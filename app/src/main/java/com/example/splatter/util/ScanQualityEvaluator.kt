@@ -74,7 +74,9 @@ object ScanQualityEvaluator {
             warnings += "Storage becoming low"
         }
 
-        val coverageCells = if (scanMode == ScanMode.ROOM) buildCoverageCells(depthCoveragePercent, scanMode) else emptyList()
+        // Room Map guidance uses real tracked ARCore planes instead of a
+        // synthetic coverage grid, so no fake cells are produced here.
+        val coverageCells = emptyList<CoverageCell>()
         val estimatedPointCount = estimatePointCount(scanMode, depthCoveragePercent, frameCount)
 
         return ScanQualityState(
@@ -99,6 +101,7 @@ object ScanQualityEvaluator {
             ScanMode.ROOM -> 550_000
             ScanMode.PHOTO -> 400_000
             ScanMode.PHOTO_SFM -> 300_000
+            ScanMode.PHOTOS, ScanMode.VIDEO -> 300_000
             ScanMode.PANORAMA -> 1 // not a point cloud; coverage is what matters
         }
         val coverageBoost = (depthCoveragePercent / 100f) * 1.4f
@@ -106,24 +109,4 @@ object ScanQualityEvaluator {
         return ((basePoints * coverageBoost * (1f + frameBoost))).toInt()
     }
 
-    private fun buildCoverageCells(depthCoveragePercent: Int, scanMode: ScanMode): List<CoverageCell> {
-        val gridSize = if (scanMode == ScanMode.ROOM) 5 else 3
-        val activeCells = ((depthCoveragePercent / 100f) * (gridSize * gridSize)).toInt().coerceAtLeast(1)
-        val cells = mutableListOf<CoverageCell>()
-
-        for (row in 0 until gridSize) {
-            for (col in 0 until gridSize) {
-                val index = row * gridSize + col
-                val active = index < activeCells
-                if (active) {
-                    cells += CoverageCell(
-                        x = (col + 1) / (gridSize + 1f),
-                        y = (row + 1) / (gridSize + 1f)
-                    )
-                }
-            }
-        }
-
-        return cells
-    }
 }

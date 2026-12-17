@@ -114,7 +114,7 @@ object MeshIo {
             val record = ByteArray(PLY_VERTEX_RECORD_BYTES)
             val vb = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN)
             for (i in 0 until vertexCount) {
-                if (bis.readNBytes(record, 0, PLY_VERTEX_RECORD_BYTES) < PLY_VERTEX_RECORD_BYTES) return null
+                if (!readFully(bis, record, PLY_VERTEX_RECORD_BYTES)) return null
                 vb.position(0)
                 positions[i * 3] = vb.float
                 positions[i * 3 + 1] = vb.float
@@ -131,7 +131,7 @@ object MeshIo {
             val faceRecord = ByteArray(13)
             val fb = ByteBuffer.wrap(faceRecord).order(ByteOrder.LITTLE_ENDIAN)
             for (f in 0 until faceCount) {
-                if (bis.readNBytes(faceRecord, 0, 13) < 13) return null
+                if (!readFully(bis, faceRecord, 13)) return null
                 fb.position(0)
                 val count = fb.get().toInt()
                 if (count != 3) return null

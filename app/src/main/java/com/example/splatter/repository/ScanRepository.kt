@@ -38,6 +38,8 @@ class ScanRepository(private val context: Context) {
             val meshFile = File(dir, "model_mesh.ply")
 
             val poseCount = dir.listFiles { _, name -> name.startsWith("pose_") }?.size ?: 0
+            val rgbCount = dir.listFiles { _, name -> name.startsWith("rgb_") && name.endsWith(".jpg") }?.size ?: 0
+            val frameCount = if (poseCount > 0) poseCount else rgbCount
 
             var pointCount = 0
             if (meshFile.exists()) {
@@ -58,19 +60,25 @@ class ScanRepository(private val context: Context) {
             }
 
             val panoramaFile = File(dir, PanoramaProcessor.PANORAMA_FILENAME)
-            val thumbFile = if (panoramaFile.exists()) ensurePanoramaThumbnail(dir, panoramaFile) else ensureThumbnail(dir)
             val titleFile = File(dir, "title.txt")
             val title = if (titleFile.exists()) titleFile.readText().trim() else "Scan $formattedDate"
 
             val modeFile = File(dir, "mode.txt")
             val scanMode = if (modeFile.exists()) ScanMode.fromId(modeFile.readText().trim()) else ScanMode.OBJECT
+            val imported = scanMode == ScanMode.PHOTOS || scanMode == ScanMode.VIDEO
+            val thumbFile = if (panoramaFile.exists()) {
+                ensurePanoramaThumbnail(dir, panoramaFile)
+            } else {
+                ensureThumbnail(dir, rotateLandscape = !imported)
+            }
+            val roomPlanFile = File(dir, com.example.splatter.processor.room.RoomPlan.PLAN_FILENAME)
 
             sessions.add(
                 ScanSession(
                     id = dir.name,
                     title = title,
                     timestamp = timestamp,
-                    frameCount = poseCount,
+                    frameCount = frameCount,
                     pointCount = pointCount,
                     datasetDirPath = dir.absolutePath,
                     scanMode = scanMode,
@@ -81,7 +89,8 @@ class ScanRepository(private val context: Context) {
                     isFavorite = File(dir, FAVORITE_MARKER).exists(),
                     processingNote = File(dir, NOTE_FILE).takeIf { it.exists() }
                         ?.readText()?.trim()?.takeIf { it.isNotEmpty() },
-                    panoramaFilePath = panoramaFile.takeIf { it.exists() }?.absolutePath
+                    panoramaFilePath = panoramaFile.takeIf { it.exists() }?.absolutePath,
+                    roomPlanFilePath = roomPlanFile.takeIf { it.exists() }?.absolutePath
                 )
             )
         }
@@ -126,7 +135,7 @@ class ScanRepository(private val context: Context) {
         }
     }
 
-    private fun ensureThumbnail(datasetDir: File): File? {
+    private fun ensureThumbnail(datasetDir: File, rotateLandscape: Boolean = true): File? {
         val thumbFile = File(datasetDir, "thumbnail.jpg")
         if (thumbFile.exists() && thumbFile.length() > 0) return thumbFile
 
@@ -136,7 +145,7 @@ class ScanRepository(private val context: Context) {
 
         return try {
             val bitmap = BitmapFactory.decodeFile(firstRgbFile.absolutePath) ?: return null
-            val orientedBmp = if (bitmap.width > bitmap.height) {
+            val orientedBmp = if (rotateLandscape && bitmap.width > bitmap.height) {
                 val matrix = Matrix().apply { postRotate(90f) }
                 val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
                 bitmap.recycle()
@@ -159,7 +168,10 @@ class ScanRepository(private val context: Context) {
         }
     }
 
-    suspend fun createNewScanSession(scanMode: ScanMode = ScanMode.OBJECT): ScanSession = withContext(Dispatchers.IO) {
+    suspend fun createNewScanSession(
+        scanMode: ScanMode = ScanMode.OBJECT,
+        titlePrefix: String? = null
+    ): ScanSession = withContext(Dispatchers.IO) {
         val timestamp = System.currentTimeMillis()
         val parentDir = File(baseDir, "scans")
         val scanDir = File(parentDir, "scan_$timestamp").apply { mkdirs() }
@@ -167,8 +179,8 @@ class ScanRepository(private val context: Context) {
         val dateFormat = SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.getDefault())
         val formattedDate = dateFormat.format(Date(timestamp))
 
-        val titleFile = File(scanDir, "title.txt")
-        val title = if (titleFile.exists()) titleFile.readText().trim() else "Scan $formattedDate"
+        val title = if (titlePrefix.isNullOrBlank()) "Scan $formattedDate" else "$titlePrefix $formattedDate"
+        File(scanDir, "title.txt").writeText(title)
 
         File(scanDir, "mode.txt").writeText(scanMode.id)
 

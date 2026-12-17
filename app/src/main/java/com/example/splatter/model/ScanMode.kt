@@ -26,15 +26,15 @@ enum class ScanMode(
     ),
     ROOM(
         id = "ROOM",
-        displayName = "Room",
+        displayName = "Room Map",
         minDepthMeters = 0.5f,
         maxDepthMeters = 5.0f,
         voxelSizeMeters = 0.015f, // 15 mm voxel size
         maxPointLimit = 1_200_000,
         enablePlaneDetection = true,
-        detailLevelText = "10–20 mm voxel (larger scale)",
-        scanDurationText = "Longer scan duration",
-        description = "0.5–5.0 m depth • 15 mm voxel size • Floor/wall detection • Larger point limit"
+        detailLevelText = "Photo-textured 3D room + LiDAR point cloud",
+        scanDurationText = "Walk slowly around the whole room",
+        description = "Walk slowly and point at every surface and object. Splatter builds a photo-textured 3D dollhouse, a LiDAR-style point-cloud view, and a measured floor plan with area and ceiling height."
     ),
     PHOTO(
         id = "PHOTO",
@@ -46,7 +46,7 @@ enum class ScanMode(
         enablePlaneDetection = false,
         detailLevelText = "Textured triangle mesh (photogrammetry-style)",
         scanDurationText = "Orbit slowly for full coverage",
-        description = "0.3–5.0 m depth • 5 mm fusion voxel • Textured photo mesh • PLY + OBJ export"
+        description = "0.3–5.0 m depth • 5 mm fusion voxel • Textured photo mesh • PLY + OBJ + GLB export"
     ),
     PHOTO_SFM(
         id = "PHOTO_SFM",
@@ -54,15 +54,41 @@ enum class ScanMode(
         minDepthMeters = 0.5f,
         maxDepthMeters = 8.0f,
         // Coarser than PHOTO: dense depth comes from plane-sweep stereo over
-        // 640px keyframes, so per-frame depth precision is ~cm-level at 2 m.
-        // A 5 mm voxel would shred into degenerate triangles like the v1.3
-        // depth-assisted bug — 12 mm keeps quad corners resolvable.
+        // keyframes, so per-frame depth precision is ~cm-level at 2 m.
         voxelSizeMeters = 0.012f,
         maxPointLimit = 1_500_000,
         enablePlaneDetection = false,
         detailLevelText = "Photo-only SfM + plane-sweep mesh (no depth sensor)",
         scanDurationText = "Orbit slowly, keep overlap between views",
-        description = "0.5–8.0 m depth • 12 mm fusion voxel • Works where depth sensor fails (shiny/thin/dark) • PLY + OBJ export"
+        description = "0.5–8.0 m depth • 12 mm fusion voxel • Works where depth fails (shiny/thin/dark) • PLY + OBJ + GLB export"
+    ),
+
+    /** Photos picked from the gallery, reconstructed with photo-only SfM. */
+    PHOTOS(
+        id = "PHOTOS",
+        displayName = "Photos → 3D",
+        minDepthMeters = 0.3f,
+        maxDepthMeters = 10.0f,
+        voxelSizeMeters = 0.012f,
+        maxPointLimit = 1_500_000,
+        enablePlaneDetection = false,
+        detailLevelText = "Textured 3D from 6–60 overlapping photos",
+        scanDurationText = "Gallery import",
+        description = "Pick lots of photos of an object from different angles. Splatter solves the camera path, builds a textured mesh and estimates scale."
+    ),
+
+    /** A video picked from the gallery, sampled into frames and reconstructed with SfM. */
+    VIDEO(
+        id = "VIDEO",
+        displayName = "Video → 3D",
+        minDepthMeters = 0.3f,
+        maxDepthMeters = 10.0f,
+        voxelSizeMeters = 0.012f,
+        maxPointLimit = 1_500_000,
+        enablePlaneDetection = false,
+        detailLevelText = "Textured 3D from a slow orbit video",
+        scanDurationText = "Gallery import",
+        description = "Pick a slow, steady video around an object. Splatter keeps up to 60 sharp frames, solves their cameras and builds a textured 3D model."
     ),
 
     /**
@@ -84,7 +110,14 @@ enum class ScanMode(
         description = "One spot • full sphere • stitched to an equirectangular 360 JPEG with Google Maps metadata"
     );
 
+    /** Modes that run on a live ARCore camera preview in the Scan screen. */
+    val isLiveCapture: Boolean
+        get() = this != PHOTOS && this != VIDEO
+
     companion object {
+        /** Order shown in the live scan-mode picker. */
+        val liveModes: List<ScanMode> = listOf(OBJECT, ROOM, PHOTO, PHOTO_SFM, PANORAMA)
+
         fun fromId(id: String?): ScanMode {
             return entries.find { it.id.equals(id, ignoreCase = true) } ?: OBJECT
         }

@@ -55,7 +55,22 @@ object PhotogrammetryProcessor {
     suspend fun process(
         datasetDir: File,
         scanMode: ScanMode,
-        onProgress: (FrameProcessor.ProcessingProgress) -> Unit
+        onProgress: (FrameProcessor.ProcessingProgress) -> Unit,
+        maxGeometryFrames: Int = MAX_GEOMETRY_FRAMES,
+        maxColorViews: Int = MAX_COLOR_VIEWS,
+        maxTriangles: Int = scanMode.maxPointLimit,
+        /** Fusion voxel size; callers can request finer detail than the scan-mode default. */
+        voxelSizeMeters: Float = scanMode.voxelSizeMeters,
+        /** Raw-depth confidence below this (0-255) is masked out before fusion. */
+        confidenceThreshold: Int = CONFIDENCE_THRESHOLD,
+        /** Depth-continuity tolerance as a fraction of depth (0.06 default). */
+        depthToleranceFactor: Float = 0.06f,
+        /** Laplacian smoothing passes after fusion (3 default). */
+        smoothingIterations: Int = 3,
+        /** Laplacian smoothing strength (0.5 default). */
+        smoothingAlpha: Float = 0.5f,
+        /** Tighter occlusion test and sharper view weighting for Room Map colours. */
+        sharpColors: Boolean = false
     ): TriangleMesh? = withContext(Dispatchers.IO) {
         onProgress(FrameProcessor.ProcessingProgress("Scanning captured frames...", 5, 0))
 
@@ -111,10 +126,11 @@ object PhotogrammetryProcessor {
         Log.i(TAG, "Found ${frames.size} usable frames for photo mesh")
 
         // ---- 2. Depth fusion into a triangle mesh ----
-        val geometryFrames = evenlySample(frames, MAX_GEOMETRY_FRAMES)
+        val geometryFrames = evenlySample(frames, maxGeometryFrames.coerceAtLeast(1))
         val fuser = DepthMeshFuser(
-            voxelSize = scanMode.voxelSizeMeters,
-            maxTriangles = scanMode.maxPointLimit
+            voxelSize = voxelSizeMeters,
+            maxTriangles = maxTriangles.coerceAtLeast(1),
+            depthToleranceFactor = depthToleranceFactor
         )
 
         for ((index, frame) in geometryFrames.withIndex()) {
@@ -128,11 +144,7 @@ object PhotogrammetryProcessor {
             // the classic source of floating fragments in ARCore raw depth
             val confidence = loadConfidence(datasetDir, frame.timestamp, depth.width, depth.height)
             if (confidence != null) {
-                for (i in depth.values.indices) {
-                    if (confidence[i] < CONFIDENCE_THRESHOLD && depth.values[i].toInt() != 0) {
-                        depth.values[i] = 0
-                    }
-                }
+                maskLowConfidenceDepth(depth.values, confidence, confidenceThreshold)
             }
 
             // Median-filter the raw depth to kill single-pixel speckle that
@@ -150,7 +162,7 @@ object PhotogrammetryProcessor {
             // triangles -> holes); a fixed coarse stride loses detail.
             val medianDepthM = DepthFilters.medianDepthMm(filteredDepth) / 1000f
             val stride = if (medianDepthM > 0f) {
-                DepthFilters.suggestStride(medianDepthM, depthFx, scanMode.voxelSizeMeters * 1.5f)
+                DepthFilters.suggestStride(medianDepthM, depthFx, voxelSizeMeters * 1.5f)
             } else 1
 
             fuser.fuseFrame(
@@ -192,8 +204,9 @@ object PhotogrammetryProcessor {
                 mesh.vertexCount
             )
         )
-        // Smooth out the raw depth jaggedness before computing normals and baking colors
-        mesh.laplacianSmooth(iterations = 3, alpha = 0.5f)
+        // Light smoothing takes the edge off raw depth noise without blurring
+        // furniture edges or shrinking small objects.
+        mesh.laplacianSmooth(iterations = smoothingIterations.coerceAtLeast(0), alpha = smoothingAlpha)
 
         onProgress(
             FrameProcessor.ProcessingProgress(
@@ -205,8 +218,8 @@ object PhotogrammetryProcessor {
         mesh.computeNormals()
 
         // ---- 3. Bake photo colors from the captured views ----
-        val colorViews = evenlySample(frames, MAX_COLOR_VIEWS)
-        val baker = MeshColorBaker(mesh)
+        val colorViews = evenlySample(frames, maxColorViews.coerceAtLeast(1))
+        val baker = MeshColorBaker(mesh, sharpColors = sharpColors)
         for ((index, frame) in colorViews.withIndex()) {
             val bitmap = try {
                 loadSampledBitmap(File(datasetDir, "rgb_${frame.timestamp}.jpg"), RGB_SAMPLE_SIZE)
@@ -255,6 +268,25 @@ object PhotogrammetryProcessor {
             )
         )
         mesh
+    }
+
+    /**
+     * Zeroes depth pixels whose confidence is below [CONFIDENCE_THRESHOLD].
+     * Confidence bytes are unsigned 0..255; reading them as signed Bytes would
+     * turn high-confidence pixels (128..255) negative and discard them.
+     */
+    internal fun maskLowConfidenceDepth(
+        depth: ShortArray,
+        confidence: ByteArray,
+        threshold: Int = CONFIDENCE_THRESHOLD
+    ) {
+        val count = minOf(depth.size, confidence.size)
+        for (i in 0 until count) {
+            val c = confidence[i].toInt() and 0xFF
+            if (c < threshold && depth[i].toInt() != 0) {
+                depth[i] = 0
+            }
+        }
     }
 
     private class DepthData(val values: ShortArray, val width: Int, val height: Int)

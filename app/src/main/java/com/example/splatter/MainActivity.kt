@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.Image
+import android.net.Uri
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
@@ -17,6 +18,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,21 +44,30 @@ import com.example.splatter.processor.FrameProcessor
 import com.example.splatter.processor.GaussianSplatTrainer
 import com.example.splatter.processor.MeshExporter
 import com.example.splatter.processor.ModelCleanup
+import com.example.splatter.processor.imports.ImportPlanner
+import com.example.splatter.processor.panorama.PanoramaCoverage
 import com.example.splatter.processor.panorama.PanoramaProcessor
 import com.example.splatter.processor.PhotogrammetryProcessor
 import com.example.splatter.processor.SfmProcessor
 import com.example.splatter.processor.PlyExporter
+import com.example.splatter.processor.room.RoomPlan
+import com.example.splatter.processor.room.RoomPlanBuilder
+import com.example.splatter.processor.room.RoomPlaneFile
+import com.example.splatter.processor.room.RoomSceneMeshBuilder
 import com.example.splatter.processor.RoomReconstructionProcessor
 import com.example.splatter.processor.mesh.TriangleMesh
 import com.example.splatter.repository.ScanRepository
 import com.example.splatter.ui.screens.GalleryScreen
 import com.example.splatter.ui.screens.PanoramaScreen
+import com.example.splatter.ui.screens.RoomMapScreen
 import com.example.splatter.ui.theme.SplatterTheme
 import com.example.splatter.ui.screens.ProcessingScreen
 import com.example.splatter.ui.screens.ScanScreen
 import com.example.splatter.ui.screens.ViewerScreen
 import com.example.splatter.util.CaptureContext
 import com.example.splatter.util.FrameSaver
+import com.example.splatter.util.MediaImporter
+import com.example.splatter.util.RoomPlaneCapture
 import com.example.splatter.util.ScanQualityEvaluator
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
@@ -71,12 +82,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
-import kotlin.math.atan2
-import kotlin.math.floor
-import kotlin.math.PI
 import kotlin.math.sqrt
 
 enum class AppScreen {
@@ -84,7 +93,8 @@ enum class AppScreen {
     SCAN,
     PROCESSING,
     VIEWER,
-    PANORAMA
+    PANORAMA,
+    ROOM_MAP
 }
 
 class MainActivity : ComponentActivity() {
@@ -110,10 +120,11 @@ class MainActivity : ComponentActivity() {
     private val frameCountState = mutableStateOf(0)
     private val trackingStatusText = mutableStateOf("Initializing AR...")
     private val scanQualityState = mutableStateOf(ScanQualityState())
-    // 12 yaw columns × 6 pitch bands show the part of the sphere still missing.
+    // 12 yaw columns × 3 pitch bands (up / level / down) = 36 cells.
     private val panoramaCoverageCellsState = mutableStateOf<Set<Int>>(emptySet())
     private val panoramaCurrentCellState = mutableIntStateOf(-1)
-    private var panoramaReferenceYawRadians: Float? = null
+    private var panoramaReferenceYawDeg: Float? = null
+    private var lastSavedPanoramaDir: FloatArray? = null
     private val pendingManualCapture = AtomicBoolean(false)
 
     private var currentActiveSession: ScanSession? = null
@@ -122,6 +133,7 @@ class MainActivity : ComponentActivity() {
 
     private var lastSavedTimestampMs = 0L
     private val captureIntervalMs = 100L
+    private var lastRoomPlaneSnapshotMs = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -135,6 +147,8 @@ class MainActivity : ComponentActivity() {
             var activeSession by remember { mutableStateOf<ScanSession?>(null) }
             var activeSplatPoints by remember { mutableStateOf<List<SplatPoint>>(emptyList()) }
             var activeMesh by remember { mutableStateOf<TriangleMesh?>(null) }
+            var activeRoomPlan by remember { mutableStateOf<RoomPlan?>(null) }
+            var activeRoomPhotoTextured by remember { mutableStateOf(false) }
             var scanPendingName by remember { mutableStateOf<ScanSession?>(null) }
             var selectedScanMode by remember { mutableStateOf(ScanMode.OBJECT) }
 
@@ -147,6 +161,8 @@ class MainActivity : ComponentActivity() {
             var trainingLoss by remember { mutableStateOf(0f) }
             var processingIsPhotoMode by remember { mutableStateOf(false) }
             var processingIsPanorama by remember { mutableStateOf(false) }
+            var processingIsImport by remember { mutableStateOf(false) }
+            var processingImportIsVideo by remember { mutableStateOf(false) }
 
             // One-line summary produced by the pipeline that just ran (which
             // pose source it used, why it fell back) — stored with the scan so
@@ -341,10 +357,392 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            /**
+             * Room Map pipeline: depth cloud -> splats + ARCore plane snapshot ->
+             * measured 2D floor plan + 3D room shell. Falls back to the splat
+             * viewer when no usable floor outline could be measured.
+             */
+            fun processRoomSession(target: ScanSession) {
+                val datasetDir = File(target.datasetDirPath)
+                processingIsPanorama = false
+                processingIsImport = false
+                processingIsPhotoMode = false
+                processingNote = null
+                lifecycleScope.launch(Dispatchers.Default) {
+                    val points = FrameProcessor.processDataset(
+                        datasetDir = datasetDir,
+                        scanMode = target.scanMode,
+                        onProgress = { progress -> applyProgress(progress) }
+                    )
+                    runOnUiThread { trainingPhase = true }
+                    val trainedPoints = try {
+                        GaussianSplatTrainer.trainOnDevice(
+                            initialPoints = points,
+                            datasetDir = datasetDir,
+                            scanMode = target.scanMode,
+                            onProgress = { progress ->
+                                runOnUiThread {
+                                    processingStepText = progress.currentStep
+                                    processingPercent = progress.progressPercent
+                                    processingPointCount = progress.pointCount
+                                    trainingIteration = progress.iteration
+                                    trainingTotalIterations = progress.totalIterations
+                                    trainingLoss = progress.loss
+                                }
+                            }
+                        )
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Room training failed, using untrained points", e)
+                        points.toList()
+                    } finally {
+                        runOnUiThread { trainingPhase = false }
+                    }
+
+                    val cleaned = ModelCleanup.removeOutliers(
+                        trainedPoints,
+                        neighbourRadiusMeters = target.scanMode.voxelSizeMeters * 2f
+                    )
+                    val plyFile = File(datasetDir, "model.ply")
+                    PlyExporter.exportToPly(cleaned, plyFile)
+                    val splatFile = File(datasetDir, "model.splat")
+                    PlyExporter.exportToSplat(cleaned, splatFile)
+
+                    val planes = RoomPlaneFile.load(File(datasetDir, RoomPlaneFile.FILENAME))
+
+                    // Build the photo-coloured room contents (furniture, floor
+                    // and walls) from the captured RGB-D frames first: the
+                    // fused mesh is also the cleanest 3D capture to measure the
+                    // floor plan from.
+                    applyProgress(FrameProcessor.ProcessingProgress("Building photo-textured 3D room...", 91, cleaned.size))
+                    val scanMesh = try {
+                        PhotogrammetryProcessor.process(
+                            datasetDir = datasetDir,
+                            scanMode = target.scanMode,
+                            maxGeometryFrames = 600,
+                            maxColorViews = 320,
+                            maxTriangles = 2_000_000,
+                            voxelSizeMeters = 0.015f,
+                            confidenceThreshold = 20,
+                            depthToleranceFactor = 0.10f,
+                            smoothingIterations = 1,
+                            smoothingAlpha = 0.4f,
+                            sharpColors = true,
+                            onProgress = { progress ->
+                                val mapped = 91 + (progress.progressPercent * 5 / 100)
+                                applyProgress(
+                                    FrameProcessor.ProcessingProgress(
+                                        progress.currentStep,
+                                        mapped,
+                                        progress.pointCount
+                                    )
+                                )
+                            }
+                        )
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Room photo mesh failed; using the measured shell", e)
+                        null
+                    }
+
+                    applyProgress(FrameProcessor.ProcessingProgress("Measuring room floor plan...", 96, cleaned.size))
+                    val planPoints: List<SplatPoint> = if (scanMesh != null && scanMesh.vertexCount > 0) {
+                        val pos = scanMesh.positions
+                        val col = scanMesh.colors
+                        val hasColor = col.size >= scanMesh.vertexCount * 3
+                        // A few hundred thousand vertices are plenty for the
+                        // footprint; avoid allocating a SplatPoint per vertex.
+                        val step = maxOf(1, scanMesh.vertexCount / 250_000)
+                        val sampled = ArrayList<SplatPoint>(scanMesh.vertexCount / step + 1)
+                        var i = 0
+                        while (i < scanMesh.vertexCount) {
+                            val p = i * 3
+                            sampled.add(
+                                SplatPoint(
+                                    x = pos[p], y = pos[p + 1], z = pos[p + 2],
+                                    r = if (hasColor) col[p] else 0.7f,
+                                    g = if (hasColor) col[p + 1] else 0.7f,
+                                    b = if (hasColor) col[p + 2] else 0.7f
+                                )
+                            )
+                            i += step
+                        }
+                        sampled
+                    } else cleaned
+                    val plan = RoomPlanBuilder.build(planes, planPoints)
+
+                    if (plan.isUsable) {
+                        val planFile = File(datasetDir, RoomPlan.PLAN_FILENAME)
+                        planFile.writeText(plan.toText())
+                        val svgFile = File(datasetDir, RoomPlan.SVG_FILENAME)
+                        svgFile.writeText(plan.toSvg(target.title))
+
+                        applyProgress(
+                            FrameProcessor.ProcessingProgress(
+                                "Building 3D room model...",
+                                97,
+                                scanMesh?.vertexCount ?: cleaned.size
+                            )
+                        )
+                        val scene = RoomSceneMeshBuilder.buildScene(plan, scanMesh)
+                        val roomMesh = scene?.mesh
+                        val meshPlyFile = if (roomMesh != null) {
+                            MeshExporter.exportMeshFiles(roomMesh, datasetDir)
+                        } else null
+                        val hasRoomMesh = roomMesh != null && meshPlyFile != null
+                        val photoRoom = hasRoomMesh && (scene?.photoTriangles ?: 0) > 0
+                        try {
+                            val status = if (photoRoom) {
+                                RoomSceneMeshBuilder.MARKER_PHOTO
+                            } else {
+                                RoomSceneMeshBuilder.MARKER_SHELL
+                            }
+                            File(datasetDir, RoomSceneMeshBuilder.SCENE_MARKER).writeText(status)
+                        } catch (_: Exception) { }
+                        makeThumbnail(datasetDir)?.let { target.thumbnailPath = it.absolutePath }
+
+                        target.plyFilePath = plyFile.absolutePath
+                        target.splatFilePath = splatFile.absolutePath
+                        target.roomPlanFilePath = planFile.absolutePath
+                        target.meshFilePath = meshPlyFile?.absolutePath
+                        target.pointCount = cleaned.size
+                        val source = when {
+                            photoRoom && plan.usedPointFallback -> "floor from depth + photo room"
+                            photoRoom -> "ARCore planes + photo room"
+                            plan.usedPointFallback -> "floor from depth, shell only"
+                            else -> "ARCore planes, shell only"
+                        }
+                        val note = "Room map: %.2f × %.2f m · %.1f m² · %.2f m ceiling · %d walls (%s)".format(
+                            Locale.US, plan.widthM, plan.depthM, plan.floorAreaM2,
+                            plan.heightM, plan.walls.size, source
+                        )
+                        persistNote(target, note)
+
+                        runOnUiThread {
+                            activeSession = target
+                            activeRoomPlan = plan
+                            activeRoomPhotoTextured = photoRoom
+                            activeMesh = roomMesh
+                            activeSplatPoints = cleaned
+                            currentScreen = AppScreen.ROOM_MAP
+                            scanPendingName = target
+                            refreshGallery()
+                        }
+                    } else {
+                        // Remove any old room outputs so this scan cannot reopen
+                        // as a stale Room Map after a failed rebuild.
+                        for (name in listOf(
+                            RoomPlan.PLAN_FILENAME,
+                            RoomPlan.SVG_FILENAME,
+                            MeshExporter.MESH_PLY_FILENAME,
+                            MeshExporter.MESH_OBJ_FILENAME,
+                            MeshExporter.MESH_GLB_FILENAME,
+                            RoomSceneMeshBuilder.SCENE_MARKER
+                        )) {
+                            try {
+                                File(datasetDir, name).delete()
+                            } catch (_: Exception) { }
+                        }
+                        makeThumbnail(datasetDir)?.let { target.thumbnailPath = it.absolutePath }
+                        target.plyFilePath = plyFile.absolutePath
+                        target.splatFilePath = splatFile.absolutePath
+                        target.meshFilePath = null
+                        target.roomPlanFilePath = null
+                        target.pointCount = cleaned.size
+                        val note = "Room map couldn't find enough floor — showing the 3D point cloud instead. " +
+                            "Walk slowly around the room with the floor in view."
+                        persistNote(target, note)
+                        runOnUiThread {
+                            activeSession = target
+                            activeRoomPlan = null
+                            activeRoomPhotoTextured = false
+                            activeMesh = null
+                            activeSplatPoints = cleaned
+                            currentScreen = AppScreen.VIEWER
+                            scanPendingName = target
+                            Toast.makeText(this@MainActivity, note, Toast.LENGTH_LONG).show()
+                            refreshGallery()
+                        }
+                    }
+                }
+            }
+
+            /**
+             * Shared Photo SfM path for AR-captured Photo SfM, imported photos
+             * and imported video. Imported datasets have no AR poses, so SfM
+             * must solve the camera path itself (or fail with a useful note).
+             */
+            fun processSfmSession(target: ScanSession, imported: Boolean, isVideo: Boolean = false) {
+                val datasetDir = File(target.datasetDirPath)
+                processingIsPanorama = false
+                processingIsPhotoMode = true
+                processingIsImport = imported
+                processingImportIsVideo = isVideo
+                processingNote = null
+                lifecycleScope.launch(Dispatchers.Default) {
+                    val mesh = SfmProcessor.process(
+                        datasetDir = datasetDir,
+                        scanMode = target.scanMode,
+                        onProgress = { progress -> applyProgress(progress) }
+                    )
+                    if (mesh == null) {
+                        val reason = if (imported) {
+                            "Could not solve these frames — use 8+ sharp, overlapping photos taken from different angles."
+                        } else {
+                            "Photo geometry couldn't be solved — showing the raw point cloud instead"
+                        }
+                        if (!imported) {
+                            fallBackToPointCloud(target, reason)
+                            return@launch
+                        }
+                        repository.setProcessingNote(target, reason)
+                        runOnUiThread {
+                            processingIsPhotoMode = false
+                            processingIsImport = false
+                            trainingPhase = false
+                            currentScreen = AppScreen.GALLERY
+                            scanPendingName = null
+                            Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
+                            refreshGallery()
+                        }
+                        return@launch
+                    }
+
+                    val meshPlyFile = MeshExporter.exportMeshFiles(mesh, datasetDir)
+                    makeThumbnail(datasetDir, rotateLandscape = !imported)?.let { thumbFile ->
+                        target.thumbnailPath = thumbFile.absolutePath
+                    }
+                    target.meshFilePath = meshPlyFile?.absolutePath
+                    target.pointCount = mesh.vertexCount
+                    val fallbackNote = if (mesh.triangleCount == 0) {
+                        "Photo SfM built ${mesh.vertexCount} sparse 3D points from ${target.frameCount} frames"
+                    } else {
+                        "Mesh built from ${target.frameCount} captured frames"
+                    }
+                    persistNote(target, fallbackNote)
+
+                    runOnUiThread {
+                        activeMesh = mesh
+                        activeSplatPoints = emptyList()
+                        activeRoomPlan = null
+                        activeSession = target
+                        currentScreen = AppScreen.VIEWER
+                        scanPendingName = target
+                        processingIsPhotoMode = false
+                        processingIsImport = false
+                        trainingPhase = false
+                        refreshGallery()
+                    }
+                }
+            }
+
+            /** Polycam-style import: gallery photos -> SfM -> textured 3D model. */
+            fun startPhotoImport(uris: List<Uri>) {
+                if (uris.size < ImportPlanner.MIN_FRAMES_FOR_SFM) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Pick at least ${ImportPlanner.MIN_FRAMES_FOR_SFM} photos of the same object from different angles",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
+                deactivateARPreview()
+                isRecordingState.value = false
+                currentActiveSession = null
+                activeRoomPlan = null
+                currentScreen = AppScreen.PROCESSING
+                processingIsPhotoMode = true
+                processingIsPanorama = false
+                processingIsImport = true
+                processingImportIsVideo = false
+                processingNote = null
+                trainingPhase = false
+                processingStepText = "Preparing photos..."
+                processingPercent = 2
+                processingPointCount = 0
+
+                lifecycleScope.launch {
+                    val session = repository.createNewScanSession(ScanMode.PHOTOS, "Photos ·")
+                    activeSession = session
+                    val summary = MediaImporter.importPhotos(
+                        context = applicationContext,
+                        uris = uris,
+                        datasetDir = File(session.datasetDirPath),
+                        onProgress = { done, total ->
+                            runOnUiThread {
+                                processingStepText = "Importing photos $done/$total..."
+                                processingPercent = 3 + (done * 14 / total.coerceAtLeast(1))
+                            }
+                        }
+                    )
+                    if (summary.frameCount < ImportPlanner.MIN_FRAMES_FOR_SFM) {
+                        val reason = "Only ${summary.frameCount} usable photos were found — pick at least ${ImportPlanner.MIN_FRAMES_FOR_SFM} sharp photos"
+                        repository.setProcessingNote(session, reason)
+                        if (summary.frameCount == 0) repository.deleteScanSession(session)
+                        currentScreen = AppScreen.GALLERY
+                        processingIsPhotoMode = false
+                        processingIsImport = false
+                        trainingPhase = false
+                        Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
+                        refreshGallery()
+                        return@launch
+                    }
+                    session.frameCount = summary.frameCount
+                    processSfmSession(session, imported = true, isVideo = false)
+                }
+            }
+
+            /** Polycam-style import: gallery video -> sharp frames -> SfM -> 3D model. */
+            fun startVideoImport(uri: Uri) {
+                deactivateARPreview()
+                isRecordingState.value = false
+                currentActiveSession = null
+                activeRoomPlan = null
+                currentScreen = AppScreen.PROCESSING
+                processingIsPhotoMode = true
+                processingIsPanorama = false
+                processingIsImport = true
+                processingImportIsVideo = true
+                processingNote = null
+                trainingPhase = false
+                processingStepText = "Reading video..."
+                processingPercent = 2
+                processingPointCount = 0
+
+                lifecycleScope.launch {
+                    val session = repository.createNewScanSession(ScanMode.VIDEO, "Video ·")
+                    activeSession = session
+                    val summary = MediaImporter.importVideo(
+                        context = applicationContext,
+                        uri = uri,
+                        datasetDir = File(session.datasetDirPath),
+                        onProgress = { done, total ->
+                            runOnUiThread {
+                                processingStepText = "Extracting video frames $done/$total..."
+                                processingPercent = 3 + (done * 18 / total.coerceAtLeast(1))
+                            }
+                        }
+                    )
+                    if (summary.frameCount < ImportPlanner.MIN_FRAMES_FOR_SFM) {
+                        val reason = "This clip gave only ${summary.frameCount} usable frames — use a steady 5–20 second orbit video"
+                        repository.setProcessingNote(session, reason)
+                        if (summary.frameCount == 0) repository.deleteScanSession(session)
+                        currentScreen = AppScreen.GALLERY
+                        processingIsPhotoMode = false
+                        processingIsImport = false
+                        trainingPhase = false
+                        Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
+                        refreshGallery()
+                        return@launch
+                    }
+                    session.frameCount = summary.frameCount
+                    processSfmSession(session, imported = true, isVideo = true)
+                }
+            }
+
             fun finishAndProcessScan() {
                 isRecordingState.value = false
                 val recordingSession = currentActiveSession ?: return
                 val capturedCount = frameCountState.value
+                recordingSession.frameCount = capturedCount
 
                 if (capturedCount == 0) {
                     Toast.makeText(this@MainActivity, "No photos captured yet!", Toast.LENGTH_SHORT).show()
@@ -366,7 +764,13 @@ class MainActivity : ComponentActivity() {
                 val photoSfmMode = recordingSession.scanMode == ScanMode.PHOTO_SFM
                 val panoramaMode = recordingSession.scanMode == ScanMode.PANORAMA
                 processingIsPhotoMode = photoMode || photoSfmMode
+                processingIsImport = false
                 processingNote = null
+
+                if (recordingSession.scanMode == ScanMode.ROOM) {
+                    processRoomSession(recordingSession)
+                    return
+                }
 
                 if (panoramaMode) {
                     stitchPanorama(recordingSession)
@@ -531,8 +935,24 @@ class MainActivity : ComponentActivity() {
                 currentScreen = AppScreen.PROCESSING
                 val photoMode = session.scanMode == ScanMode.PHOTO
                 val photoSfmMode = session.scanMode == ScanMode.PHOTO_SFM
-                processingIsPhotoMode = photoMode || photoSfmMode
+                processingIsPhotoMode = photoMode || photoSfmMode || session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO
+                processingIsImport = session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO
                 processingNote = null
+
+                // Route each stored mode to its own pipeline before the legacy
+                // point-cloud branch below.
+                if (session.scanMode == ScanMode.ROOM) {
+                    processRoomSession(session)
+                    return
+                }
+                if (session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO) {
+                    processSfmSession(
+                        session,
+                        imported = true,
+                        isVideo = session.scanMode == ScanMode.VIDEO
+                    )
+                    return
+                }
 
                 // A stored 360 sweep re-stitches into a panorama; it has no
                 // geometry to reconstruct, so it must not reach the point-cloud
@@ -670,34 +1090,115 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val photoImportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.PickMultipleVisualMedia(ImportPlanner.MAX_PHOTOS)
+            ) { uris ->
+                if (uris.isNotEmpty()) startPhotoImport(uris)
+            }
+            val videoImportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.PickVisualMedia()
+            ) { uri ->
+                if (uri != null) startVideoImport(uri)
+            }
+
             when (currentScreen) {
                 AppScreen.GALLERY -> {
                     GalleryScreen(
                         sessions = scanSessions,
-                        onStartNewScan = {
+                        onStartMode = { mode ->
+                            selectedScanMode = mode
                             lifecycleScope.launch {
-                                val newSession = repository.createNewScanSession(scanMode = selectedScanMode)
+                                val newSession = repository.createNewScanSession(scanMode = mode)
                                 currentActiveSession = newSession
                                 activeSession = newSession
+                                activeRoomPlan = null
                                 frameCountState.value = 0
                                 isRecordingState.value = false
+                                panoramaCoverageCellsState.value = emptySet()
+                                panoramaCurrentCellState.intValue = -1
+                                panoramaReferenceYawDeg = null
+                                lastSavedPanoramaDir = null
                                 activateARPreview()
                                 checkAndInitAR()
                                 currentScreen = AppScreen.SCAN
                             }
                         },
+                        onImportPhotos = {
+                            photoImportLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onImportVideo = {
+                            videoImportLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                            )
+                        },
                         onOpenSession = { selectedSession ->
                             val panoramaFile = selectedSession.getPanoramaFile()
+                            val roomPlanFile = selectedSession.getRoomPlanFile()
                             val meshFile = selectedSession.getMeshFile()
-                            if (panoramaFile != null && panoramaFile.exists()) {
+                            val roomSceneReady = File(selectedSession.datasetDirPath, RoomSceneMeshBuilder.SCENE_MARKER).exists()
+                            val roomHasFrames = selectedSession.getDatasetDir()
+                                .listFiles { _, name -> name.startsWith("rgb_") && name.endsWith(".jpg") }
+                                ?.isNotEmpty() == true
+                            if (roomPlanFile != null && roomPlanFile.exists() && !roomSceneReady && roomHasFrames) {
+                                // Older Room Maps stored only the white shell. Rebuild
+                                // once from the stored frames to add the room contents.
+                                processExistingSession(selectedSession)
+                            } else if (roomPlanFile != null && roomPlanFile.exists()) {
+                                // Room Map: load the measured plan and its 3D room.
+                                activeSession = selectedSession
+                                processingIsPhotoMode = false
+                                currentScreen = AppScreen.PROCESSING
+                                processingStepText = "Loading room map..."
+                                processingPercent = 40
+                                processingPointCount = selectedSession.pointCount
+                                lifecycleScope.launch(Dispatchers.Default) {
+                                    val plan = try {
+                                        RoomPlan.fromText(roomPlanFile.readText())
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    val mesh = if (meshFile != null && meshFile.exists()) {
+                                        MeshExporter.loadMeshPly(meshFile)
+                                    } else null
+                                    val points = selectedSession.getPlyFile()
+                                        ?.takeIf { it.exists() }
+                                        ?.let { PlyExporter.loadPlyFile(it) }
+                                        ?: emptyList()
+                                    val markerStatus = try {
+                                        File(selectedSession.datasetDirPath, RoomSceneMeshBuilder.SCENE_MARKER)
+                                            .readText().trim()
+                                    } catch (_: Exception) {
+                                        ""
+                                    }
+                                    val photoTextured = markerStatus == RoomSceneMeshBuilder.MARKER_PHOTO && mesh != null
+                                    runOnUiThread {
+                                        if (plan != null) {
+                                            activeRoomPlan = plan
+                                            activeRoomPhotoTextured = photoTextured
+                                            activeMesh = mesh
+                                            activeSplatPoints = points
+                                            currentScreen = AppScreen.ROOM_MAP
+                                        } else {
+                                            activeRoomPlan = null
+                                            activeRoomPhotoTextured = false
+                                            currentScreen = AppScreen.GALLERY
+                                            Toast.makeText(this@MainActivity, "Failed to load room map", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            } else if (panoramaFile != null && panoramaFile.exists()) {
                                 // A 360 capture has no mesh or point cloud behind it:
                                 // what was produced is the stitched JPEG.
                                 activeSession = selectedSession
                                 activeMesh = null
+                                activeRoomPlan = null
                                 activeSplatPoints = emptyList()
                                 currentScreen = AppScreen.PANORAMA
                             } else if (meshFile != null && meshFile.exists()) {
                                 activeSession = selectedSession
+                                activeRoomPlan = null
                                 processingIsPhotoMode = true
                                 currentScreen = AppScreen.PROCESSING
                                 processingStepText = "Loading Photo Mesh..."
@@ -722,6 +1223,7 @@ class MainActivity : ComponentActivity() {
                                 val plyFile = selectedSession.getPlyFile()
                                 if (plyFile != null && plyFile.exists()) {
                                     activeSession = selectedSession
+                                    activeRoomPlan = null
                                     processingIsPhotoMode = false
                                     activeMesh = null
                                     currentScreen = AppScreen.PROCESSING
@@ -767,6 +1269,10 @@ class MainActivity : ComponentActivity() {
                         selectedMode = selectedScanMode,
                         onModeSelected = { mode ->
                             selectedScanMode = mode
+                            panoramaCoverageCellsState.value = emptySet()
+                            panoramaCurrentCellState.intValue = -1
+                            panoramaReferenceYawDeg = null
+                            lastSavedPanoramaDir = null
                             currentActiveSession?.let { current ->
                                 current.scanMode = mode
                                 lifecycleScope.launch(Dispatchers.IO) {
@@ -811,7 +1317,8 @@ class MainActivity : ComponentActivity() {
                                         if (selectedScanMode == ScanMode.PANORAMA) {
                                             panoramaCoverageCellsState.value = emptySet()
                                             panoramaCurrentCellState.intValue = -1
-                                            panoramaReferenceYawRadians = null
+                                            panoramaReferenceYawDeg = null
+                                            lastSavedPanoramaDir = null
                                         }
                                         scanQualityState.value = ScanQualityState(frameCount = 0)
                                         isRecordingState.value = true
@@ -824,7 +1331,8 @@ class MainActivity : ComponentActivity() {
                                     if (currentActiveSession?.scanMode == ScanMode.PANORAMA) {
                                         panoramaCoverageCellsState.value = emptySet()
                                         panoramaCurrentCellState.intValue = -1
-                                        panoramaReferenceYawRadians = null
+                                        panoramaReferenceYawDeg = null
+                                        lastSavedPanoramaDir = null
                                     }
                                     isRecordingState.value = true
                                     currentActiveSession?.let { recordPanoramaContext(it) }
@@ -837,10 +1345,22 @@ class MainActivity : ComponentActivity() {
                             finishAndProcessScan()
                         },
                         onBackClicked = {
+                            val abandoned = currentActiveSession
+                            val hadFrames = frameCountState.value
                             isRecordingState.value = false
                             deactivateARPreview()
+                            currentActiveSession = null
                             currentScreen = AppScreen.GALLERY
-                            refreshGallery()
+                            if (abandoned != null && hadFrames == 0) {
+                                // Don't leave an empty scan card behind when the
+                                // user opens the camera and backs straight out.
+                                lifecycleScope.launch {
+                                    repository.deleteScanSession(abandoned)
+                                    refreshGallery()
+                                }
+                            } else {
+                                refreshGallery()
+                            }
                         },
                         glSurfaceViewProvider = { getOrCreateGLSurfaceView() }
                     )
@@ -857,8 +1377,9 @@ class MainActivity : ComponentActivity() {
                         trainingLoss = trainingLoss,
                         titleText = when {
                             processingIsPanorama -> "Stitching 360° Photo"
+                            processingIsImport -> if (processingImportIsVideo) "Building 3D from Video" else "Building 3D from Photos"
                             processingIsPhotoMode -> "Building Photo Mesh"
-                            else -> "Processing 3D Splat Model"
+                            else -> "Processing 3D Model"
                         },
                         pointCountLabel = when {
                             processingIsPanorama -> "Sphere"
@@ -900,6 +1421,28 @@ class MainActivity : ComponentActivity() {
                     } else {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text("Error: Session not found")
+                        }
+                    }
+                }
+
+                AppScreen.ROOM_MAP -> {
+                    val sessionToView = activeSession
+                    val planToView = activeRoomPlan
+                    if (sessionToView != null && planToView != null) {
+                        RoomMapScreen(
+                            session = sessionToView,
+                            plan = planToView,
+                            mesh = activeMesh,
+                            photoTextured = activeRoomPhotoTextured,
+                            points = activeSplatPoints,
+                            onBackClicked = {
+                                currentScreen = AppScreen.GALLERY
+                                refreshGallery()
+                            }
+                        )
+                    } else {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("Error: Room map not found")
                         }
                     }
                 }
@@ -965,7 +1508,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Creates thumbnail.jpg from the first captured RGB frame; returns null on failure. */
-    private fun makeThumbnail(datasetDir: File): File? {
+    private fun makeThumbnail(datasetDir: File, rotateLandscape: Boolean = true): File? {
         return try {
             val firstRgbFile = datasetDir.listFiles { _, name -> name.startsWith("rgb_") && name.endsWith(".jpg") }
                 ?.minByOrNull { it.name.removePrefix("rgb_").removeSuffix(".jpg").toLongOrNull() ?: Long.MAX_VALUE }
@@ -973,7 +1516,7 @@ class MainActivity : ComponentActivity() {
 
             val thumbFile = File(datasetDir, "thumbnail.jpg")
             val bitmap = BitmapFactory.decodeFile(firstRgbFile.absolutePath) ?: return null
-            val orientedBmp = if (bitmap.width > bitmap.height) {
+            val orientedBmp = if (rotateLandscape && bitmap.width > bitmap.height) {
                 val matrix = Matrix().apply { postRotate(90f) }
                 val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
                 bitmap.recycle()
@@ -1240,11 +1783,17 @@ class MainActivity : ComponentActivity() {
                 GLES20.glDisableVertexAttribArray(texCoordAttrib)
 
                 val trackingState = frame.camera.trackingState
-                val planeCount = try {
-                    activeSession.getAllTrackables(Plane::class.java).count { it.trackingState == TrackingState.TRACKING }
+                val trackedPlanes = try {
+                    activeSession.getAllTrackables(Plane::class.java).filter {
+                        it.trackingState == TrackingState.TRACKING && it.subsumedBy == null
+                    }
                 } catch (_: Exception) {
-                    0
+                    emptyList()
                 }
+                val planeCount = trackedPlanes.size
+                val floorPlanes = trackedPlanes.count { it.type == Plane.Type.HORIZONTAL_UPWARD_FACING }
+                val wallPlanes = trackedPlanes.count { it.type == Plane.Type.VERTICAL }
+                val ceilingPlanes = trackedPlanes.count { it.type == Plane.Type.HORIZONTAL_DOWNWARD_FACING }
 
                 val depthCoveragePercent = estimateDepthCoveragePercent(frame)
                 val brightness = estimateBrightness(frame)
@@ -1258,33 +1807,30 @@ class MainActivity : ComponentActivity() {
                 } else 0f
                 lastCameraPosition = currentPose.clone()
 
+                val activeMode = currentActiveSession?.scanMode ?: ScanMode.OBJECT
+                val poseMatrix = FloatArray(16)
+                frame.camera.pose.toMatrix(poseMatrix, 0)
+                val forwardX = -poseMatrix[8]
+                val forwardY = -poseMatrix[9]
+                val forwardZ = -poseMatrix[10]
+
                 // ARCore's world heading is arbitrary, but relative rotation
                 // from the first direction is stable and shows which part of
-                // the sweep is still missing.
-                if (isRecordingState.value && currentActiveSession?.scanMode == ScanMode.PANORAMA &&
+                // the 360 ring is still missing.
+                if (isRecordingState.value && activeMode == ScanMode.PANORAMA &&
                     trackingState == TrackingState.TRACKING
                 ) {
-                    val poseMatrix = FloatArray(16)
-                    frame.camera.pose.toMatrix(poseMatrix, 0)
-                    val forwardX = -poseMatrix[8]
-                    val forwardY = -poseMatrix[9]
-                    val forwardZ = -poseMatrix[10]
-                    val horizontalLength = sqrt(forwardX * forwardX + forwardZ * forwardZ)
-                    if (horizontalLength > 0.01f) {
-                        val yaw = atan2(forwardX, forwardZ)
-                        val reference = panoramaReferenceYawRadians ?: yaw.also {
-                            panoramaReferenceYawRadians = it
+                    val (yawDeg, pitchDeg) = PanoramaCoverage.yawPitchDegrees(forwardX, forwardY, forwardZ)
+                    val reference = panoramaReferenceYawDeg ?: yawDeg.also {
+                        panoramaReferenceYawDeg = it
+                    }
+                    val delta = PanoramaCoverage.yawDeltaDegrees(reference, yawDeg)
+                    val cell = PanoramaCoverage.cellFor(delta, pitchDeg)
+                    if (cell != panoramaCurrentCellState.intValue || cell !in panoramaCoverageCellsState.value) {
+                        runOnUiThread {
+                            panoramaCoverageCellsState.value = panoramaCoverageCellsState.value + cell
+                            panoramaCurrentCellState.intValue = cell
                         }
-                        val twoPi = 2f * PI.toFloat()
-                        var delta = (yaw - reference) % twoPi
-                        if (delta < 0f) delta += twoPi
-                        val column = floor(delta / twoPi * 12f).toInt().coerceIn(0, 11)
-                        val pitch = atan2(forwardY, horizontalLength)
-                        val row = floor(((pitch / PI.toFloat()) + 0.5f) * 6f)
-                            .toInt().coerceIn(0, 5)
-                        val cell = row * 12 + column
-                        panoramaCoverageCellsState.value = panoramaCoverageCellsState.value + cell
-                        panoramaCurrentCellState.intValue = cell
                     }
                 }
 
@@ -1296,7 +1842,7 @@ class MainActivity : ComponentActivity() {
                     brightness = brightness,
                     frameCount = frameCountState.value,
                     elapsedRecordingMs = System.currentTimeMillis() - scanStartedAtMs,
-                    scanMode = currentActiveSession?.scanMode ?: ScanMode.OBJECT,
+                    scanMode = activeMode,
                     storageLow = false,
                     previouslyScannedAreaDetected = false
                 )
@@ -1305,8 +1851,13 @@ class MainActivity : ComponentActivity() {
                     trackingStatusText.value = when (trackingState) {
                         TrackingState.TRACKING -> {
                             if (isRecordingState.value) {
-                                val modeName = currentActiveSession?.scanMode?.displayName ?: "Scan"
-                                if (planeCount > 0) "Capturing $modeName ($planeCount planes tracked)" else "Capturing $modeName..."
+                                val modeName = activeMode.displayName
+                                when {
+                                    activeMode == ScanMode.ROOM ->
+                                        "Capturing Room Map — floor $floorPlanes · walls $wallPlanes"
+                                    planeCount > 0 -> "Capturing $modeName ($planeCount planes tracked)"
+                                    else -> "Capturing $modeName..."
+                                }
                             } else if (frameCountState.value > 0) {
                                 "Captured ${frameCountState.value} photos"
                             } else {
@@ -1318,13 +1869,26 @@ class MainActivity : ComponentActivity() {
                     }
                     scanQualityState.value = quality.copy(
                         frameCount = frameCountState.value,
-                        pointCount = (quality.pointCount.coerceAtLeast(0))
+                        pointCount = (quality.pointCount.coerceAtLeast(0)),
+                        floorPlaneCount = floorPlanes,
+                        wallPlaneCount = wallPlanes,
+                        ceilingPlaneCount = ceilingPlanes
                     )
                 }
 
                 val now = System.currentTimeMillis()
                 val isManual = pendingManualCapture.compareAndSet(true, false)
-                val isAutoRec = isRecordingState.value && (now - lastSavedTimestampMs >= captureIntervalMs)
+                val elapsedSinceSave = now - lastSavedTimestampMs
+                val isPanorama = activeMode == ScanMode.PANORAMA
+                val angleSinceLastPano = lastSavedPanoramaDir?.let { prev ->
+                    PanoramaCoverage.angleBetweenDegrees(prev[0], prev[1], prev[2], forwardX, forwardY, forwardZ)
+                } ?: 360f
+                val isAutoRec = isRecordingState.value && PanoramaCoverage.shouldAutoCapture(
+                    isPanorama = isPanorama,
+                    elapsedMs = elapsedSinceSave,
+                    angleSinceLastFrameDeg = angleSinceLastPano,
+                    captureIntervalMs = captureIntervalMs
+                )
 
                 if ((isManual || isAutoRec) && trackingState == TrackingState.TRACKING) {
                     lastSavedTimestampMs = now
@@ -1332,8 +1896,21 @@ class MainActivity : ComponentActivity() {
                         val targetDir = File(activeScan.datasetDirPath)
                         val saved = FrameSaver.saveFrameData(frame, now, targetDir)
                         if (saved) {
+                            if (isPanorama) {
+                                lastSavedPanoramaDir = floatArrayOf(forwardX, forwardY, forwardZ)
+                            }
+                            if (activeScan.scanMode == ScanMode.ROOM && now - lastRoomPlaneSnapshotMs >= 300L) {
+                                lastRoomPlaneSnapshotMs = now
+                                val snapshot = RoomPlaneCapture.snapshot(activeSession)
+                                if (snapshot.isNotEmpty()) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        RoomPlaneCapture.writeSnapshot(targetDir, snapshot)
+                                    }
+                                }
+                            }
                             runOnUiThread {
                                 frameCountState.value += 1
+                                activeScan.frameCount = frameCountState.value
                                 if (isManual) {
                                     Toast.makeText(this@MainActivity, "📸 Photo ${frameCountState.value} captured!", Toast.LENGTH_SHORT).show()
                                 }

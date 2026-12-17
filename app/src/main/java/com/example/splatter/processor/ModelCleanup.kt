@@ -19,7 +19,11 @@ object ModelCleanup {
 
     /** Above this many points the O(27n) neighbour scan is skipped to keep
      *  processing snappy on low-end devices. */
-    const val MAX_POINTS = 600_000
+    const val MAX_POINTS = 1_500_000
+
+    /** Above this many points only the fast voxel-neighbourhood test is used
+     *  (the exact radius fallback would scan the whole cloud per sparse point). */
+    private const val EXACT_CHECK_MAX_POINTS = 600_000
 
     /**
      * Drops points that have fewer than [minNeighbours] other points within a
@@ -40,6 +44,7 @@ object ModelCleanup {
         minNeighbours: Int = 3
     ): List<SplatPoint> {
         if (points.size < 24 || points.size > MAX_POINTS || neighbourRadiusMeters <= 0f) return points
+        val exactCheck = points.size <= EXACT_CHECK_MAX_POINTS
 
         // Voxel hash of the reconstruction. Cell size = search radius, so a
         // point's neighbours can only live in its own cell or the 26 around it.
@@ -75,7 +80,7 @@ object ModelCleanup {
                 kept.add(p)
                 continue
             }
-            if (countWithinRadius(points, p, radiusSq) >= minNeighbours) kept.add(p)
+            if (exactCheck && countWithinRadius(points, p, radiusSq) >= minNeighbours) kept.add(p)
         }
         return kept
     }

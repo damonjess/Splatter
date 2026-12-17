@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -40,7 +41,7 @@ object PanoramaProcessor {
 
     /** Minimum angular change (degrees) between selected frames, so a still phone
      *  doesn't contribute forty frames of the same direction. */
-    private const val MIN_ANGLE_STEP_DEG = 12f
+    private const val MIN_ANGLE_STEP_DEG = 7f
 
     /** Longest side of each decoded source photo; keep detail for sharp seams. */
     private const val FRAME_MAX_DIM = 1920
@@ -161,8 +162,18 @@ object PanoramaProcessor {
             return null
         }
 
-        val step = (candidates.size / MAX_FRAMES).coerceAtLeast(1)
-        val chosen = candidates.filterIndexed { index, _ -> index % step == 0 }.take(MAX_FRAMES)
+        // Spread the cap over the WHOLE sweep. Taking every Nth frame and
+        // stopping at 40 used to leave the last part of the turn unstitched.
+        val chosen = if (candidates.size <= MAX_FRAMES) {
+            candidates
+        } else {
+            List(MAX_FRAMES) { i ->
+                val idx = (i.toDouble() * (candidates.size - 1) / (MAX_FRAMES - 1))
+                    .roundToInt()
+                    .coerceIn(0, candidates.size - 1)
+                candidates[idx]
+            }.distinctBy { it.first }
+        }
 
         val frames = ArrayList<PanoramaStitcher.Frame>(chosen.size)
         chosen.forEachIndexed { index, entry ->

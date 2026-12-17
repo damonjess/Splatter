@@ -31,7 +31,14 @@ class PhotoView(
  * Pure Kotlin — no Android dependencies. Requires mesh normals to be
  * computed beforehand (TriangleMesh.computeNormals).
  */
-class MeshColorBaker(mesh: TriangleMesh) {
+class MeshColorBaker(
+    mesh: TriangleMesh,
+    /**
+     * Room Map tuning: tighter occlusion tolerance and sharper view weighting
+     * so photo colours stay crisp. Other modes keep the original softer blend.
+     */
+    private val sharpColors: Boolean = false
+) {
 
     private val positions = mesh.positions
     private val normals = mesh.normals
@@ -87,7 +94,13 @@ class MeshColorBaker(mesh: TriangleMesh) {
                 val depthMm = (depth[dv * dW + du].toInt() and 0xFFFF)
                 if (depthMm > 0) {
                     val depthM = depthMm / 1000f
-                    val tolerance = maxOf(0.08f, 0.06f * camZ)
+                    // Tight tolerance: do not borrow colour from a surface
+                    // behind or in front of this vertex (edges, furniture).
+                    val tolerance = if (sharpColors) {
+                        maxOf(0.04f, 0.03f * camZ)
+                    } else {
+                        maxOf(0.08f, 0.06f * camZ)
+                    }
                     if (kotlin.math.abs(depthM - camZ) > tolerance) continue
                 }
             }
@@ -101,7 +114,14 @@ class MeshColorBaker(mesh: TriangleMesh) {
             val facing = -(nx * dx + ny * dy + nz * dz) / dist
             if (facing <= 0.05f) continue
 
-            val weight = (facing * facing) / (dist * dist + 0.05f)
+            // Strongly prefer close, front-facing views so colours stay crisp
+            // instead of being washed out by distant grazing views.
+            val weight = if (sharpColors) {
+                val dist2 = dist * dist
+                (facing * facing * facing) / (dist2 * dist2 + 0.05f)
+            } else {
+                (facing * facing) / (dist * dist + 0.05f)
+            }
 
             val color = pixels[v * w + u]
             colorSumR[i] += ((color ushr 16) and 0xFF) / 255f * weight

@@ -84,7 +84,11 @@ object GlbWriter {
             append(escape(generator))
             append("\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
             append("\"meshes\":[{\"name\":\"SplatterScan\",\"primitives\":[{")
-            append("\"attributes\":{\"POSITION\":0,\"COLOR_0\":1},\"indices\":2,\"mode\":4}]}],")
+            append("\"attributes\":{\"POSITION\":0,\"COLOR_0\":1},\"indices\":2,\"mode\":4,\"material\":0}]}],")
+            // Double-sided so the room scan is visible from outside the walls
+            // in external glTF viewers as well as in the app.
+            append("\"materials\":[{\"doubleSided\":true,\"pbrMetallicRoughness\":")
+            append("{\"baseColorFactor\":[1.0,1.0,1.0,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":1.0}}],")
             append("\"buffers\":[{\"byteLength\":").append(binBytes.size).append("}],")
             append("\"bufferViews\":[")
             append("{\"buffer\":0,\"byteOffset\":0,\"byteLength\":").append(positionsBytes)
@@ -98,7 +102,8 @@ object GlbWriter {
             append("\"accessors\":[")
             append("{\"bufferView\":0,\"componentType\":").append(FLOAT)
             append(",\"count\":").append(vertexCount).append(",\"type\":\"VEC3\",\"min\":")
-            append(bounds(minX, minY, minZ, maxX, maxY, maxZ)).append("},")
+            append(boundsMin(minX, minY, minZ))
+            append(",\"max\":").append(boundsMax(maxX, maxY, maxZ)).append("},")
             append("{\"bufferView\":1,\"componentType\":").append(FLOAT)
             append(",\"count\":").append(vertexCount).append(",\"type\":\"VEC3\"},")
             append("{\"bufferView\":2,\"componentType\":").append(UINT)
@@ -132,11 +137,12 @@ object GlbWriter {
         return padded
     }
 
-    /** glTF requires min/max on POSITION, one value per component of the VEC3. */
-    private fun bounds(
-        minX: Float, minY: Float, minZ: Float,
-        maxX: Float, maxY: Float, maxZ: Float
-    ): String = "[$minX,$minY,$minZ],[$maxX,$maxY,$maxZ]"
+    /** glTF requires separate min and max arrays on POSITION. */
+    private fun boundsMin(minX: Float, minY: Float, minZ: Float): String =
+        "[$minX,$minY,$minZ]"
+
+    private fun boundsMax(maxX: Float, maxY: Float, maxZ: Float): String =
+        "[$maxX,$maxY,$maxZ]"
 
     private fun escape(value: String): String =
         value.replace("\\", "\\\\").replace("\"", "\\\"")

@@ -3,18 +3,27 @@ package com.example.splatter.ui.viewer
 import android.content.Context
 import android.opengl.GLSurfaceView
 import android.util.AttributeSet
-import android.view.GestureDetector
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
+import com.example.splatter.model.SplatPoint
 import com.example.splatter.processor.mesh.TriangleMesh
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+import kotlin.math.tan
 
 /**
  * Orbit-controlled 3D mesh viewport with Polycam-style interactions:
- *  - one-finger orbit, two-finger pan, pinch zoom
+ *  - one-finger orbit
+ *  - two-finger drag to move the model in the view plane
+ *  - pinch to zoom
  *  - turntable auto-rotate ([setAutoRotate]) that pauses on touch
  *  - flick inertia after a fast orbit
  *  - double-tap to reset the view
+ *
+ * Touch handling is done pointer-by-pointer so changing the number of
+ * fingers (pinch start/end) never makes the camera jump.
  */
 class MeshView @JvmOverloads constructor(
     context: Context,
@@ -22,9 +31,6 @@ class MeshView @JvmOverloads constructor(
 ) : GLSurfaceView(context, attrs) {
 
     val renderer = GLMeshRenderer()
-
-    private var previousX = 0f
-    private var previousY = 0f
 
     // ---- turntable ----
     private var autoRotate = false
@@ -54,52 +60,21 @@ class MeshView @JvmOverloads constructor(
         }
     }
 
-    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            renderer.cameraDistance = (renderer.cameraDistance / detector.scaleFactor).coerceIn(0.1f, 60.0f)
-            requestRender()
-            return true
-        }
-    })
-
-    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onScroll(
-            e1: MotionEvent?,
-            e2: MotionEvent,
-            distanceX: Float,
-            distanceY: Float
-        ): Boolean {
-            if (e2.pointerCount == 2) {
-                renderer.targetX += distanceX * 0.003f
-                renderer.targetY -= distanceY * 0.003f
-                requestRender()
-                return true
-            }
-            return false
-        }
-
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            stopMotion()
-            resetCamera()
-            return true
-        }
-
-        override fun onFling(
-            e1: MotionEvent?,
-            e2: MotionEvent,
-            velocityX: Float,
-            velocityY: Float
-        ): Boolean {
-            if (e2.pointerCount > 1) return false
-            // Only inherit horizontal momentum — vertical orbit inertia feels
-            // wrong because pitch is clamped at the poles
-            if (abs(velocityX) < abs(velocityY)) return false
-            inertia = true
-            inertiaVelocity = -velocityX * 0.02f
-            postDelayed(inertiaTicker, 16)
-            return true
-        }
-    })
+    // ---- touch state ----
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var lastX = 0f
+    private var lastY = 0f
+    private var lastFocusX = 0f
+    private var lastFocusY = 0f
+    private var lastPinchSpan = 0f
+    private var usedMultiTouch = false
+    private var downX = 0f
+    private var downY = 0f
+    private var downTime = 0L
+    private var lastTapTime = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
+    private var velocityTracker: VelocityTracker? = null
 
     init {
         setEGLContextClientVersion(3)
@@ -107,16 +82,46 @@ class MeshView @JvmOverloads constructor(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun setMesh(mesh: TriangleMesh) {
+    fun setMesh(mesh: TriangleMesh, reframe: Boolean = true) {
         queueEvent {
-            renderer.setMesh(mesh)
+            renderer.setMesh(mesh, reframe)
+            requestRender()
+        }
+    }
+
+    /** Switches the viewport to the LiDAR-style coloured point cloud. */
+    fun setPointCloud(points: List<SplatPoint>, reframe: Boolean = false) {
+        queueEvent {
+            renderer.setPointCloud(points, reframe)
+            requestRender()
+        }
+    }
+
+    fun setPointCloud(positions: FloatArray, colors: FloatArray, count: Int, reframe: Boolean = false) {
+        queueEvent {
+            renderer.setPointCloud(positions, colors, count, reframe)
+            requestRender()
+        }
+    }
+
+    /** Closer, higher dollhouse framing used by the Room Map views. */
+    fun setDollhouseFraming() {
+        queueEvent {
+            renderer.setFraming(pitch = 28f, distanceFactor = 1.3f)
+            requestRender()
+        }
+    }
+
+    fun setPointSize(px: Float) {
+        queueEvent {
+            renderer.lidarPointSize = px
             requestRender()
         }
     }
 
     fun setWireframe(enabled: Boolean) {
         queueEvent {
-            renderer.wireframeMode = enabled
+            renderer.setWireframeEnabled(enabled)
             requestRender()
         }
     }
@@ -162,32 +167,173 @@ class MeshView @JvmOverloads constructor(
         removeCallbacks(inertiaTicker)
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        scaleDetector.onTouchEvent(event)
-        gestureDetector.onTouchEvent(event)
+    /**
+     * Moves the orbit target so the model follows two fingers in the screen
+     * plane. The step is scaled by camera distance so the model stays under
+     * the fingers at any zoom level.
+     */
+    private fun panByScreen(dxF: Float, dyF: Float) {
+        if (dxF == 0f && dyF == 0f) return
+        val viewHeight = height.coerceAtLeast(1).toFloat()
+        val worldPerPx = (2f * renderer.cameraDistance * tan(Math.toRadians(45.0 / 2.0)).toFloat()) / viewHeight
+        val yaw = Math.toRadians(renderer.yawDegrees.toDouble()).toFloat()
+        val pitch = Math.toRadians(renderer.pitchDegrees.toDouble()).toFloat()
+        val rightX = cos(yaw)
+        val rightZ = -sin(yaw)
+        val upX = -sin(yaw) * sin(pitch)
+        val upY = cos(pitch)
+        val upZ = -cos(yaw) * sin(pitch)
+        renderer.targetX += (-rightX * dxF + upX * dyF) * worldPerPx
+        renderer.targetY += (upY * dyF) * worldPerPx
+        renderer.targetZ += (-rightZ * dxF + upZ * dyF) * worldPerPx
+    }
 
+    private fun startMultiTouch(event: MotionEvent) {
+        if (event.pointerCount < 2) return
+        val x0 = event.getX(0); val y0 = event.getY(0)
+        val x1 = event.getX(1); val y1 = event.getY(1)
+        lastFocusX = (x0 + x1) * 0.5f
+        lastFocusY = (y0 + y1) * 0.5f
+        lastPinchSpan = hypot((x1 - x0).toDouble(), (y1 - y0).toDouble()).toFloat().coerceAtLeast(1f)
+        usedMultiTouch = true
+        inertia = false
+        removeCallbacks(inertiaTicker)
+        velocityTracker?.clear()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                // Touch takes control: pause turntable and inertia
                 stopMotion()
-                previousX = event.x
-                previousY = event.y
+                activePointerId = event.getPointerId(0)
+                lastX = event.x
+                lastY = event.y
+                downX = event.x
+                downY = event.y
+                downTime = event.eventTime
+                usedMultiTouch = false
+                lastPinchSpan = 0f
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
             }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                startMultiTouch(event)
+            }
+
             MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount == 1) {
-                    val dx = event.x - previousX
-                    val dy = event.y - previousY
-
-                    renderer.yawDegrees = (renderer.yawDegrees - dx * 0.3f) % 360f
-                    renderer.pitchDegrees = (renderer.pitchDegrees + dy * 0.3f).coerceIn(-85f, 85f)
-
-                    previousX = event.x
-                    previousY = event.y
-
+                velocityTracker?.addMovement(event)
+                if (event.pointerCount >= 2) {
+                    if (lastPinchSpan <= 0f) startMultiTouch(event)
+                    val x0 = event.getX(0); val y0 = event.getY(0)
+                    val x1 = event.getX(1); val y1 = event.getY(1)
+                    val focusX = (x0 + x1) * 0.5f
+                    val focusY = (y0 + y1) * 0.5f
+                    val span = hypot((x1 - x0).toDouble(), (y1 - y0).toDouble()).toFloat().coerceAtLeast(1f)
+                    val dFocusX = focusX - lastFocusX
+                    val dFocusY = focusY - lastFocusY
+                    val scale = (span / lastPinchSpan).coerceIn(0.5f, 2f)
+                    // Moving fingers apart zooms in (smaller orbit distance).
+                    renderer.cameraDistance = (renderer.cameraDistance / scale).coerceIn(0.25f, 80f)
+                    panByScreen(dFocusX, dFocusY)
+                    lastFocusX = focusX
+                    lastFocusY = focusY
+                    lastPinchSpan = span
                     requestRender()
+                } else if (event.pointerCount == 1) {
+                    val index = event.findPointerIndex(activePointerId)
+                    if (index < 0) {
+                        activePointerId = event.getPointerId(0)
+                        lastX = event.getX(0)
+                        lastY = event.getY(0)
+                    } else {
+                        val x = event.getX(index)
+                        val y = event.getY(index)
+                        if (usedMultiTouch) {
+                            // Finger lifted from a pinch: continue from here, no jump.
+                            lastX = x
+                            lastY = y
+                            usedMultiTouch = false
+                        } else {
+                            val dx = x - lastX
+                            val dy = y - lastY
+                            renderer.yawDegrees = (renderer.yawDegrees - dx * 0.3f) % 360f
+                            renderer.pitchDegrees = (renderer.pitchDegrees + dy * 0.3f).coerceIn(-85f, 85f)
+                            lastX = x
+                            lastY = y
+                            requestRender()
+                        }
+                    }
                 }
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upIndex = event.actionIndex
+                val upId = event.getPointerId(upIndex)
+                if (upId == activePointerId) {
+                    val newIndex = if (upIndex == 0) 1 else 0
+                    if (newIndex < event.pointerCount) {
+                        activePointerId = event.getPointerId(newIndex)
+                        lastX = event.getX(newIndex)
+                        lastY = event.getY(newIndex)
+                    }
+                } else {
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx >= 0) {
+                        lastX = event.getX(idx)
+                        lastY = event.getY(idx)
+                    }
+                }
+                // Keep usedMultiTouch set so the next single-finger move does
+                // not orbit from a stale baseline.
+                usedMultiTouch = true
+                lastPinchSpan = 0f
+                velocityTracker?.clear()
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val duration = event.eventTime - downTime
+                val moved = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
+                val wasTap = duration < 350 && moved < dp(16f)
+                if (wasTap) {
+                    val now = event.eventTime
+                    val tapDist = hypot((event.x - lastTapX).toDouble(), (event.y - lastTapY).toDouble())
+                    if (now - lastTapTime < 300 && tapDist < dp(48f)) {
+                        lastTapTime = 0L
+                        resetCamera()
+                    } else {
+                        lastTapTime = now
+                        lastTapX = event.x
+                        lastTapY = event.y
+                    }
+                } else if (!usedMultiTouch && velocityTracker != null && event.pointerCount == 1) {
+                    velocityTracker?.addMovement(event)
+                    velocityTracker?.computeCurrentVelocity(1000)
+                    val vx = velocityTracker?.xVelocity ?: 0f
+                    val vy = velocityTracker?.yVelocity ?: 0f
+                    if (abs(vx) > 350f && abs(vx) > abs(vy)) {
+                        inertia = true
+                        inertiaVelocity = -vx * 0.02f
+                        postDelayed(inertiaTicker, 16)
+                    }
+                }
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                usedMultiTouch = false
+                lastPinchSpan = 0f
+                velocityTracker?.recycle()
+                velocityTracker = null
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                usedMultiTouch = false
+                lastPinchSpan = 0f
+                velocityTracker?.recycle()
+                velocityTracker = null
             }
         }
         return true
     }
+
+    private fun dp(value: Float): Float = value * resources.displayMetrics.density
 }

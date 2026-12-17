@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -51,8 +53,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -60,6 +62,7 @@ import com.example.splatter.model.ScanMode
 import com.example.splatter.model.ScanSession
 import com.example.splatter.processor.MeshExporter
 import com.example.splatter.processor.PlyExporter
+import com.example.splatter.processor.room.RoomPlan
 import com.example.splatter.ui.theme.Amber
 import com.example.splatter.ui.theme.Coral
 import com.example.splatter.ui.theme.Fog
@@ -73,6 +76,7 @@ import com.example.splatter.ui.theme.OnMint
 import com.example.splatter.ui.theme.Periwinkle
 import com.example.splatter.ui.theme.Snow
 import com.example.splatter.util.PanoramaExporter
+import com.example.splatter.util.RoomPlanExporter
 import com.example.splatter.util.ScanArchiveExporter
 import java.io.File
 
@@ -86,7 +90,9 @@ private enum class SortOrder(val label: String) {
 @Composable
 fun GalleryScreen(
     sessions: List<ScanSession>,
-    onStartNewScan: () -> Unit,
+    onStartMode: (ScanMode) -> Unit,
+    onImportPhotos: () -> Unit,
+    onImportVideo: () -> Unit,
     onOpenSession: (ScanSession) -> Unit,
     onDeleteSession: (ScanSession) -> Unit,
     onRenameSession: (ScanSession, String) -> Unit,
@@ -125,7 +131,7 @@ fun GalleryScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 34.dp, bottom = 14.dp),
+                    .padding(top = 34.dp, bottom = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -151,22 +157,21 @@ fun GalleryScreen(
                     Text(
                         "ⓘ",
                         color = Fog,
-                        fontSize = 16.sp,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
-
-                Spacer(Modifier.width(8.dp))
-
-                Button(
-                    onClick = onStartNewScan,
-                    colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = OnMint),
-                    shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
-                ) {
-                    Text("+ New Scan", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                }
             }
+
+            // ---- Quick actions: create or import a 3D capture ----
+            QuickActions(
+                onStartMode = onStartMode,
+                onImportPhotos = onImportPhotos,
+                onImportVideo = onImportVideo
+            )
+
+            Spacer(Modifier.height(10.dp))
 
             // ---- Search ----
             OutlinedTextField(
@@ -189,7 +194,7 @@ fun GalleryScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
 
             // ---- Sort + filter chips ----
             Row(
@@ -203,11 +208,11 @@ fun GalleryScreen(
                 FilterChip("★", favoritesOnly, Modifier.weight(0.55f)) { favoritesOnly = !favoritesOnly }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
             // ---- Content ----
             if (sessions.isEmpty()) {
-                EmptyState(onStartNewScan)
+                EmptyState(onStartNewScan = { onStartMode(ScanMode.ROOM) })
             } else if (visible.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("No scans match your search", color = Fog, fontSize = 14.sp)
@@ -263,6 +268,55 @@ fun GalleryScreen(
 }
 
 @Composable
+private fun QuickActions(
+    onStartMode: (ScanMode) -> Unit,
+    onImportPhotos: () -> Unit,
+    onImportVideo: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        QuickActionTile("📦", "Object\nscan", Mint, OnMint) { onStartMode(ScanMode.OBJECT) }
+        QuickActionTile("🏠", "Map a\nroom", Periwinkle, Ink) { onStartMode(ScanMode.ROOM) }
+        QuickActionTile("🖼", "Photos\n→ 3D", Snow, Ink, onClick = onImportPhotos)
+        QuickActionTile("🎬", "Video\n→ 3D", Snow, Ink, onClick = onImportVideo)
+        QuickActionTile("🌐", "360\nphoto", Amber, Ink) { onStartMode(ScanMode.PANORAMA) }
+    }
+}
+
+@Composable
+private fun QuickActionTile(
+    emoji: String,
+    label: String,
+    container: Color,
+    content: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(container)
+            .clickable { onClick() }
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(emoji, fontSize = 17.sp)
+        Spacer(Modifier.width(6.dp))
+        Text(
+            label,
+            color = content,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            lineHeight = 12.sp,
+            maxLines = 2
+        )
+    }
+}
+
+@Composable
 private fun FilterChip(
     label: String,
     active: Boolean,
@@ -294,23 +348,23 @@ private fun EmptyState(onStartNewScan: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Text("◍", fontSize = 46.sp, color = Mint)
-            Spacer(Modifier.height(12.dp))
-            Text("No 3D scans yet", color = Snow, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text("◍", fontSize = 44.sp, color = Mint)
+            Spacer(Modifier.height(10.dp))
+            Text("No 3D captures yet", color = Snow, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Capture RGB-D frames and stitch them\ninto a model you can orbit in 360°.",
+                "Pick photos, a video or a room above —\nall processing stays on this phone.",
                 color = Fog,
                 fontSize = 13.sp,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(18.dp))
             Button(
                 onClick = onStartNewScan,
                 colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = OnMint),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text("Start your first scan", fontWeight = FontWeight.Bold)
+                Text("Map your first room", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -333,6 +387,16 @@ private fun ScanGridCard(
     val panoramaFile = remember(session.id) {
         session.getPanoramaFile()?.takeIf { it.exists() }
     }
+    val roomPlanFile = remember(session.id) {
+        session.getRoomPlanFile()?.takeIf { it.exists() }
+    }
+    val roomSvgFile = remember(session.id) {
+        File(session.datasetDirPath, RoomPlan.SVG_FILENAME).takeIf { it.exists() }
+    }
+    val glbFile = remember(session.id) {
+        File(session.datasetDirPath, MeshExporter.MESH_GLB_FILENAME).takeIf { it.exists() }
+    }
+    val isRoomMap = roomPlanFile != null
 
     Card(
         modifier = Modifier
@@ -362,6 +426,16 @@ private fun ScanGridCard(
                         )
                     }
                 }
+                if (isRoomMap) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Periwinkle.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("🗺", fontSize = 42.sp)
+                    }
+                }
 
                 // Mode badge
                 Box(
@@ -372,7 +446,7 @@ private fun ScanGridCard(
                         .background(Ink.copy(alpha = 0.7f))
                         .padding(horizontal = 7.dp, vertical = 3.dp)
                 ) {
-                    Text(modeLabel(session.scanMode), color = Snow, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    Text(modeLabel(session.scanMode, isRoomMap), color = Snow, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                 }
 
                 // Favorite heart
@@ -416,7 +490,16 @@ private fun ScanGridCard(
                         containerColor = InkElevated
                     ) {
                         DropdownMenuItem(
-                            text = { Text("Open in 360°", color = Snow) },
+                            text = {
+                                Text(
+                                    when {
+                                        isRoomMap -> "Open room map"
+                                        panoramaFile != null -> "Open in 360°"
+                                        else -> "Open in 360°"
+                                    },
+                                    color = Snow
+                                )
+                            },
                             onClick = { menuOpen = false; onOpen() }
                         )
                         DropdownMenuItem(
@@ -427,6 +510,27 @@ private fun ScanGridCard(
                             text = { Text("Rename", color = Snow) },
                             onClick = { menuOpen = false; onRenameClick() }
                         )
+                        if (roomSvgFile != null) {
+                            DropdownMenuItem(
+                                text = { Text("Save floor plan (SVG)", color = Snow) },
+                                onClick = {
+                                    menuOpen = false
+                                    val ok = RoomPlanExporter.saveSvgToDownloads(context, roomSvgFile, session.title)
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "Saved to Downloads/Splatter3D" else "Could not save floor plan",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share floor plan (SVG)", color = Snow) },
+                                onClick = {
+                                    menuOpen = false
+                                    RoomPlanExporter.shareSvg(context, roomSvgFile, session.title)
+                                }
+                            )
+                        }
                         if (panoramaFile != null) {
                             DropdownMenuItem(
                                 text = { Text("Save 360° to Photos", color = Snow) },
@@ -448,12 +552,12 @@ private fun ScanGridCard(
                                 }
                             )
                         }
-                        if (panoramaFile == null) {
+                        if (panoramaFile == null && !isRoomMap) {
                             DropdownMenuItem(
                                 text = { Text("Save to Downloads", color = Snow) },
                                 onClick = {
                                     menuOpen = false
-                                    val ok = if (hasModel && plyFile != null) {
+                                    val ok = if (hasModel) {
                                         PlyExporter.exportPlyToDownloads(context, plyFile, session.title)
                                     } else false
                                     Toast.makeText(
@@ -464,16 +568,12 @@ private fun ScanGridCard(
                                 }
                             )
                         }
-                        if (isMesh && File(session.datasetDirPath, MeshExporter.MESH_GLB_FILENAME).exists()) {
+                        if (glbFile != null) {
                             DropdownMenuItem(
-                                text = { Text("Share GLB (3D file)", color = Snow) },
+                                text = { Text(if (isRoomMap) "Share 3D room (GLB)" else "Share GLB (3D file)", color = Snow) },
                                 onClick = {
                                     menuOpen = false
-                                    MeshExporter.shareFile(
-                                        context,
-                                        File(session.datasetDirPath, MeshExporter.MESH_GLB_FILENAME),
-                                        session.title
-                                    )
+                                    MeshExporter.shareFile(context, glbFile, session.title)
                                 }
                             )
                         }
@@ -499,13 +599,17 @@ private fun ScanGridCard(
                     color = Snow,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
                     text = when {
+                        isRoomMap -> "Room map · %d frames".format(session.frameCount)
                         panoramaFile != null -> "equirect 360° · %d frames".format(session.frameCount)
                         isMesh -> "%,d verts · %d frames".format(session.pointCount, session.frameCount)
+                        session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO ->
+                            "%,d points · %d source frames".format(session.pointCount, session.frameCount)
                         else -> "%,d points · %d frames".format(session.pointCount, session.frameCount)
                     },
                     color = Fog,
@@ -520,8 +624,8 @@ private fun ScanGridCard(
                         text = note,
                         color = Mist,
                         fontSize = 9.sp,
-                        lineHeight = 11.sp,
-                        maxLines = 3,
+                        lineHeight = 12.sp,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -538,12 +642,14 @@ private fun ScanGridCard(
                 ) {
                     Text(
                         when {
+                            isRoomMap -> "🗺 Open map"
                             panoramaFile != null -> "🌐 Open 360°"
                             hasModel -> "View 360°"
                             else -> "⚡ Process"
                         },
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
                     )
                 }
             }
@@ -551,11 +657,13 @@ private fun ScanGridCard(
     }
 }
 
-private fun modeLabel(mode: ScanMode): String = when (mode) {
+private fun modeLabel(mode: ScanMode, isRoomMap: Boolean = false): String = when (mode) {
     ScanMode.OBJECT -> "📦 Object"
-    ScanMode.ROOM -> "🏠 Room"
+    ScanMode.ROOM -> if (isRoomMap) "🗺 Room Map" else "🏠 Room"
     ScanMode.PHOTO -> "📷 Photo Mesh"
     ScanMode.PHOTO_SFM -> "🔭 Photo SfM"
+    ScanMode.PHOTOS -> "🖼 Photos → 3D"
+    ScanMode.VIDEO -> "🎬 Video → 3D"
     ScanMode.PANORAMA -> "🌐 360 Photo"
 }
 

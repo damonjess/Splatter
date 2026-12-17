@@ -61,8 +61,9 @@ class GlbWriterTest {
         // Accessors describe the mesh we handed in
         assertTrue(json.contains("\"POSITION\":0"))
         assertTrue(json.contains("\"COLOR_0\":1"))
-        assertTrue(json.contains("\"count\":4,\"type\":\"VEC3\",\"min\":[0.0,0.0,0.0],[1.0,1.0,0.0]"))
+        assertTrue(json.contains("\"count\":4,\"type\":\"VEC3\",\"min\":[0.0,0.0,0.0],\"max\":[1.0,1.0,0.0]"))
         assertTrue(json.contains("\"count\":6,\"type\":\"SCALAR\""))
+        assertTrue(json.contains("\"doubleSided\":true"))
     }
 
     @Test

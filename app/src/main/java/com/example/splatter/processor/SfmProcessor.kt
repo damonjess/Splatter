@@ -54,7 +54,7 @@ object SfmProcessor {
     private const val MAX_SFM_FRAMES = 48
 
     /** Max reference frames for dense plane-sweep stereo. */
-    private const val MAX_DENSE_FRAMES = 12
+    private const val MAX_DENSE_FRAMES = 14
 
     /** Max support (comparison) views per dense sweep. */
     private const val MAX_SUPPORT_VIEWS = 5
@@ -108,7 +108,7 @@ object SfmProcessor {
         // ---- 3. Load and preprocess keyframes ----
         data class LoadedFrame(
             val sfm: SfmFrame,
-            val pose: FloatArray,
+            val pose: FloatArray?,
             val fx: Float, val fy: Float, val cx: Float, val cy: Float
         )
 
@@ -150,6 +150,7 @@ object SfmProcessor {
             return@withContext null
         }
         val sfmFrames = loaded.map { it.sfm }
+        val imported = sfmFrames.none { it.arPose != null }
 
         // ---- 4. Structure-from-Motion ----
         val reconstructor = SfmReconstructor(
@@ -189,8 +190,8 @@ object SfmProcessor {
 
         // ---- 5. Dense plane-sweep stereo ----
         val sweep = PlaneSweepStereo(
-            gridWidth = 128,
-            gridHeight = 96,
+            gridWidth = 144,
+            gridHeight = 108,
             minDepthM = scanMode.minDepthMeters,
             maxDepthM = scanMode.maxDepthMeters,
             depthSteps = 64,
@@ -309,13 +310,13 @@ object SfmProcessor {
         }
         if (sweepValid == 0) {
             Log.w(TAG, "All dense sweeps failed — SfM poses likely inconsistent")
-            return@withContext null
+            return@withContext finishSparse(sfm, sfmFrames.size, registered.size, solved, imported, onProgress)
         }
 
         val mesh = fuser.buildMesh()
         if (mesh.triangleCount == 0) {
             Log.w(TAG, "Fused mesh came out empty")
-            return@withContext null
+            return@withContext finishSparse(sfm, sfmFrames.size, registered.size, solved, imported, onProgress)
         }
 
         onProgress(FrameProcessor.ProcessingProgress("Smoothing mesh topology...", 88, mesh.vertexCount))
@@ -356,10 +357,39 @@ object SfmProcessor {
                 "Photo SfM mesh ready — ${mesh.triangleCount} triangles",
                 99,
                 mesh.vertexCount,
-                note = noteFor(solved, registered.size, sfmFrames.size, mesh.triangleCount)
+                note = noteFor(solved, registered.size, sfmFrames.size, mesh.triangleCount, imported)
             )
         )
         mesh
+    }
+
+    /**
+     * When SfM solved the cameras and produced 3D points but dense stereo
+     * yielded no triangles (weak texture, very wide baseline), return the
+     * coloured sparse SfM points as a point mesh rather than dead-ending.
+     */
+    private fun finishSparse(
+        sfm: SfmResult?,
+        totalFrames: Int,
+        registeredCount: Int,
+        solved: SolvedPoses,
+        imported: Boolean,
+        onProgress: (FrameProcessor.ProcessingProgress) -> Unit
+    ): TriangleMesh? {
+        if (sfm == null || solved.source != "photo SfM" || sfm.mesh.vertexCount == 0) return null
+        val mesh = sfm.mesh
+        mesh.computeNormals()
+        val scaleInfo = if (imported) "scale estimated — imported media has no depth data" else "metric"
+        onProgress(
+            FrameProcessor.ProcessingProgress(
+                "Photo SfM solved ${registeredCount} views — showing ${mesh.vertexCount} sparse 3D points",
+                99,
+                mesh.vertexCount,
+                note = "Photo SfM solved $registeredCount of $totalFrames frames but dense meshing was empty — " +
+                    "showing ${mesh.vertexCount} sparse 3D points ($scaleInfo)"
+            )
+        )
+        return mesh
     }
 
     // ---- pose solving helpers ----
@@ -383,14 +413,19 @@ object SfmProcessor {
     )
 
     private fun resolvePoses(frames: List<SfmFrame>, sfm: SfmResult?): SolvedPoses {
+        val hasArPoses = frames.any { it.arPose != null }
         if (sfm != null) {
             val registered = frames.indices.filter { sfm.poses.getOrNull(it) != null }
-            if (registered.size >= minRegisteredFrames(frames.size)) {
+            if (registered.size >= minRegisteredFrames(frames.size, hasArPoses)) {
                 return SolvedPoses(sfm.poses, registered, "photo SfM")
             }
-            Log.i(TAG, "SfM only registered ${registered.size} frames — falling back to AR poses")
+            Log.i(TAG, "SfM only registered ${registered.size} frames")
         } else {
-            Log.w(TAG, "SfM failed — using ARCore tracking poses instead")
+            Log.w(TAG, "SfM failed — no photo solution")
+        }
+        if (!hasArPoses) {
+            // Imported photos/video have no AR tracking poses to fall back on.
+            return SolvedPoses(List(frames.size) { null }, emptyList(), "photo SfM (incomplete)")
         }
 
         val poses = List<FloatArray?>(frames.size) { i -> frames[i].arPose }
@@ -407,19 +442,22 @@ object SfmProcessor {
         solved: SolvedPoses,
         registeredCount: Int,
         totalFrames: Int,
-        triangleCount: Int
+        triangleCount: Int,
+        imported: Boolean
     ): String = if (solved.source == "photo SfM") {
-        "Photo SfM reconstructed %d of %d keyframes into %,d triangles".format(
-            registeredCount, totalFrames, triangleCount
+        val base = "Photo SfM reconstructed %d of %d %s into %,d triangles".format(
+            registeredCount, totalFrames, if (imported) "frames" else "keyframes", triangleCount
         )
+        if (imported) "$base · scale estimated (no depth data)" else base
     } else {
         "Photo SfM couldn't solve the camera path — rebuilt from AR tracking over %d frames (%,d triangles)".format(
             registeredCount, triangleCount
         )
     }
 
-    /** A partial SfM solution is only preferred when it covers most keyframes. */
-    private fun minRegisteredFrames(total: Int): Int = maxOf(2, minOf(6, total / 2))
+    /** A partial SfM solution is only preferred when it covers enough keyframes. */
+    private fun minRegisteredFrames(total: Int, hasArPoses: Boolean): Int =
+        if (hasArPoses) maxOf(2, minOf(6, total / 2)) else maxOf(2, minOf(6, total / 4))
 
     /**
      * Second SfM attempt with looser feature/matching parameters, run only if
@@ -452,50 +490,70 @@ object SfmProcessor {
 
     private class FrameFile(
         val timestamp: Long,
-        val pose: FloatArray,
+        val pose: FloatArray?,
         val fx: Float, val fy: Float, val cx: Float, val cy: Float,
         val imgWidth: Int, val imgHeight: Int
     )
 
+    /**
+     * Enumerates both capture layouts: live AR sessions (pose + rgb) and
+     * gallery imports (rgb + intrinsics only, no pose). Imported frames are
+     * ordered by timestamp, which preserves the order picked / extracted.
+     */
     private fun enumerateFrames(datasetDir: File): List<FrameFile> {
+        val out = ArrayList<FrameFile>()
         val poseFiles = datasetDir
             .listFiles { _, name -> name.startsWith("pose_") && name.endsWith(".txt") }
             ?.sortedBy { it.name.removePrefix("pose_").removeSuffix(".txt").toLongOrNull() ?: 0L }
             ?: emptyList()
 
-        val out = ArrayList<FrameFile>(poseFiles.size)
         for (poseFile in poseFiles) {
             val ts = poseFile.name.removePrefix("pose_").removeSuffix(".txt").toLongOrNull() ?: continue
             if (!File(datasetDir, "rgb_$ts.jpg").exists()) continue
+            val pose = parsePoseMatrix(poseFile)
+            out.add(frameFileFor(datasetDir, ts, pose) ?: continue)
+        }
+        if (out.isNotEmpty()) return out
 
-            val pose = parsePoseMatrix(poseFile) ?: continue
-            val intrinsics = parseIntrinsics(File(datasetDir, "intrinsics_$ts.txt"))
-
-            val imgW: Int
-            val imgH: Int
-            if (intrinsics != null && intrinsics.size >= 6 && intrinsics[4] > 0) {
-                imgW = intrinsics[4].toInt(); imgH = intrinsics[5].toInt()
-            } else {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(File(datasetDir, "rgb_$ts.jpg").absolutePath, bounds)
-                imgW = bounds.outWidth; imgH = bounds.outHeight
-            }
-            if (imgW <= 0 || imgH <= 0) continue
-
-            out.add(
-                FrameFile(
-                    timestamp = ts,
-                    pose = pose,
-                    fx = intrinsics?.getOrNull(0) ?: (imgW * 0.8f),
-                    fy = intrinsics?.getOrNull(1) ?: (imgH * 0.8f),
-                    cx = intrinsics?.getOrNull(2) ?: (imgW * 0.5f),
-                    cy = intrinsics?.getOrNull(3) ?: (imgH * 0.5f),
-                    imgWidth = imgW,
-                    imgHeight = imgH
-                )
-            )
+        // No pose files: a Photos → 3D / Video → 3D import dataset.
+        val rgbFiles = datasetDir
+            .listFiles { _, name -> name.startsWith("rgb_") && name.endsWith(".jpg") }
+            ?.sortedBy { it.name.removePrefix("rgb_").removeSuffix(".jpg").toLongOrNull() ?: 0L }
+            ?: emptyList()
+        for (rgb in rgbFiles) {
+            val ts = rgb.name.removePrefix("rgb_").removeSuffix(".jpg").toLongOrNull() ?: continue
+            out.add(frameFileFor(datasetDir, ts, null) ?: continue)
         }
         return out
+    }
+
+    private fun frameFileFor(datasetDir: File, ts: Long, pose: FloatArray?): FrameFile? {
+        val rgbFile = File(datasetDir, "rgb_$ts.jpg")
+        if (!rgbFile.exists()) return null
+        val intrinsics = parseIntrinsics(File(datasetDir, "intrinsics_$ts.txt"))
+        val imgW: Int
+        val imgH: Int
+        if (intrinsics != null && intrinsics.size >= 6 && intrinsics[4] > 0) {
+            imgW = intrinsics[4].toInt(); imgH = intrinsics[5].toInt()
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(rgbFile.absolutePath, bounds)
+            imgW = bounds.outWidth; imgH = bounds.outHeight
+        }
+        if (imgW <= 0 || imgH <= 0) return null
+        // Imported frames store estimated intrinsics; fall back to a normal
+        // phone lens (~35° half-FOV) if an intrinsics file is missing.
+        val fallbackF = maxOf(imgW, imgH) * 0.72f
+        return FrameFile(
+            timestamp = ts,
+            pose = pose,
+            fx = intrinsics?.getOrNull(0) ?: fallbackF,
+            fy = intrinsics?.getOrNull(1) ?: fallbackF,
+            cx = intrinsics?.getOrNull(2) ?: (imgW * 0.5f),
+            cy = intrinsics?.getOrNull(3) ?: (imgH * 0.5f),
+            imgWidth = imgW,
+            imgHeight = imgH
+        )
     }
 
     /**
@@ -507,9 +565,9 @@ object SfmProcessor {
         val all = frames.indices.toList()
         if (frames.size <= maxCount) return all
 
-        val positions = frames.mapIndexed { i, f ->
+        val positions = frames.map { f ->
             val p = f.pose
-            if (p.size == 16) floatArrayOf(p[12], p[13], p[14]) else null
+            if (p != null && p.size == 16) floatArrayOf(p[12], p[13], p[14]) else null
         }
         val havePositions = positions.all { it != null } &&
             positions.map { it!![0] to it[1] }.distinct().size > 2

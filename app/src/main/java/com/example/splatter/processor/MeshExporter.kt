@@ -41,11 +41,16 @@ object MeshExporter {
                 // Binary glTF — the format 3D viewers, Blender and Polycam read.
                 // Vertex colours are baked in, so the exported model is textured
                 // even though the app builds meshes with vertex colours only.
-                try {
-                    val glbFile = File(datasetDir, MESH_GLB_FILENAME)
-                    glbFile.writeBytes(GlbWriter.encode(mesh))
-                } catch (e: Exception) {
-                    Log.w(TAG, "GLB export skipped: ${e.message}")
+                // Sparse SfM fallbacks have no triangles, so no GLB for those.
+                if (mesh.triangleCount > 0) {
+                    try {
+                        val glbFile = File(datasetDir, MESH_GLB_FILENAME)
+                        glbFile.writeBytes(GlbWriter.encode(mesh))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "GLB export skipped: ${e.message}")
+                    }
+                } else {
+                    File(datasetDir, MESH_GLB_FILENAME).delete()
                 }
 
                 Log.i(TAG, "Exported photo mesh: ${mesh.vertexCount} verts / ${mesh.triangleCount} tris")

@@ -18,10 +18,13 @@ data class ScanSession(
     /** One-line summary of how this scan was reconstructed (set after processing). */
     var processingNote: String? = null,
     /** 360° panorama JPEG, when this scan was captured in 360 Photo mode. */
-    var panoramaFilePath: String? = null
+    var panoramaFilePath: String? = null,
+    /** Measured floor plan text, when this scan was captured in Room Map mode. */
+    var roomPlanFilePath: String? = null
 ) {
     fun getDatasetDir(): File = File(datasetDirPath)
     fun getPanoramaFile(): File? = panoramaFilePath?.let { File(it) }
+    fun getRoomPlanFile(): File? = roomPlanFilePath?.let { File(it) }
     fun getPlyFile(): File? = plyFilePath?.let { File(it) }
     fun getSplatFile(): File? = splatFilePath?.let { File(it) }
     fun getMeshFile(): File? = meshFilePath?.let { File(it) }

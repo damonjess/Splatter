@@ -13,5 +13,9 @@ data class ScanQualityState(
     val frameCount: Int = 0,
     val pointCount: Int = 0,
     val warnings: List<String> = emptyList(),
-    val coverageCells: List<CoverageCell> = emptyList()
+    val coverageCells: List<CoverageCell> = emptyList(),
+    /** Live ARCore plane counts used by Room Map guidance. */
+    val floorPlaneCount: Int = 0,
+    val wallPlaneCount: Int = 0,
+    val ceilingPlaneCount: Int = 0
 )

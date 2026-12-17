@@ -242,6 +242,47 @@ class SfmEndToEndTest {
     }
 
     @Test
+    fun `imported frames without AR poses still reconstruct and get a sane fallback scale`() {
+        // Gallery imports carry no ARCore poses. SfM must solve the cameras on
+        // its own and normalise the arbitrary gauge to a usable metric range.
+        val frames = SyntheticScene.poses().mapIndexed { i, pose ->
+            SfmFrame(
+                index = i,
+                pixels = SyntheticScene.render(pose),
+                width = SyntheticScene.IMG_W,
+                height = SyntheticScene.IMG_H,
+                fx = SyntheticScene.FX,
+                fy = SyntheticScene.FY,
+                cx = SyntheticScene.CX,
+                cy = SyntheticScene.CY,
+                arPose = null
+            )
+        }
+        val result = SfmReconstructor(
+            maxFeatures = 400,
+            matchRadius = 60f,
+            ransacIterations = 200,
+            maxReprojErrorPx = 1.5f
+        ).reconstruct(frames)
+
+        assertNotNull("SfM should solve pose-less imported frames", result)
+        result!!
+        assertEquals(4, result.poses.count { it != null })
+        assertTrue("points=${result.pointsXyz.size}", result.pointsXyz.size >= 30)
+        assertNotNull(result.mesh)
+        assertEquals(result.pointsXyz.size, result.mesh.vertexCount)
+        // No AR poses to scale against: the fallback normalises scene diagonal
+        // to ~3 m. Verify the points land in a finite, metre-scale box.
+        val bb = result.mesh.boundingBox()
+        val diag = sqrt(
+            (bb[3] - bb[0]) * (bb[3] - bb[0]) +
+                (bb[4] - bb[1]) * (bb[4] - bb[1]) +
+                (bb[5] - bb[2]) * (bb[5] - bb[2])
+        )
+        assertTrue("fallback diagonal=$diag", diag in 1.5f..5.0f)
+    }
+
+    @Test
     fun `plane sweep recovers block and backdrop depths`() {
         val frames = buildFrames()
         val poses = SyntheticScene.poses()
