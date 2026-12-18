@@ -371,11 +371,12 @@ class SpaceQualityRegressionTest {
         report.scanTypeId = "multi_room"
         report.frames = 10
         report.failureReason = "no_depth_frames"
+        report.errorDetail = "test detail"
         report.atlasStatus = "no_color_views"
         report.recordGain(1.2f, 1.0f, 0.9f)
         report.recordGain(1.1f, 1.05f, 0.95f)
         val failedText = report.build()
-        assertTrue(failedText.contains("[result]\nstatus=failed\nreason=no_depth_frames\n"))
+        assertTrue(failedText.contains("[result]\nstatus=failed\nreason=no_depth_frames\nerror=test detail\n"))
         assertTrue(failedText.contains("[mesh]\navailable=false\n"))
         assertTrue(failedText.contains("atlas_status=no_color_views\n"))
         assertTrue(failedText.contains("gain_r_min=1.1\n"))

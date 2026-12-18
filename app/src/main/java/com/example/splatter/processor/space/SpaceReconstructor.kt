@@ -17,6 +17,7 @@ import com.example.splatter.processor.mesh.MeshIo
 import com.example.splatter.processor.mesh.PhotoView
 import com.example.splatter.processor.mesh.TriangleMesh
 import com.example.splatter.processor.room.CapturedPlane
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -95,6 +96,7 @@ object SpaceReconstructor {
         val report = SpaceDiagnosticsReport()
         report.scanTypeId = scanType.id
         report.durationMs = durationMs
+        try {
         onProgress(FrameProcessor.ProcessingProgress("Scanning captured frames...", 4, 0))
 
         if (!datasetDir.exists() || !datasetDir.isDirectory) {
@@ -674,6 +676,21 @@ object SpaceReconstructor {
             metadata = metadata,
             usedTextureAtlas = atlasResult != null
         )
+        } catch (e: CancellationException) {
+            if (datasetDir.isDirectory) {
+                report.failureReason = "cancelled"
+                report.errorDetail = e.message ?: "cancelled"
+                SpaceDiagnostics.save(datasetDir, report.build())
+            }
+            throw e
+        } catch (e: Exception) {
+            if (datasetDir.isDirectory) {
+                report.failureReason = "exception"
+                report.errorDetail = e.message ?: e.javaClass.simpleName
+                SpaceDiagnostics.save(datasetDir, report.build())
+            }
+            throw e
+        }
     }
 
     private fun enumerateFrames(datasetDir: File): List<FrameInfo> {

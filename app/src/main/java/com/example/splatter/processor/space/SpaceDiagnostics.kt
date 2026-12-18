@@ -44,6 +44,7 @@ object SpaceDiagnostics {
  */
 class SpaceDiagnosticsReport {
     var failureReason: String = "in_progress"
+    var errorDetail: String = ""
 
     // capture
     var scanTypeId: String = ""
@@ -128,6 +129,7 @@ class SpaceDiagnosticsReport {
         diag.section("result")
         diag.line("status", if (failureReason == "ok") "ok" else "failed")
         diag.line("reason", failureReason)
+        if (errorDetail.isNotEmpty()) diag.line("error", errorDetail)
 
         diag.section("capture")
         diag.line("scan_type", scanTypeId)
