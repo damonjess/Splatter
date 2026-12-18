@@ -96,7 +96,8 @@ object SpaceReconstructor {
         // a stale mesh, plan or metadata that looks like a fresh result.
         for (name in listOf(
             PLY_FILENAME, OBJ_FILENAME, GLB_FILENAME, MTL_FILENAME, TEXTURE_FILENAME,
-            SpaceUvStore.FILENAME, SpaceLayout.FILENAME, SpaceLayout.SVG_FILENAME, SpaceMetadata.FILENAME
+            SpaceUvStore.FILENAME, SpaceLayout.FILENAME, SpaceLayout.SVG_FILENAME,
+            SpaceMetadata.FILENAME, SpaceMeasurementsStore.FILENAME
         )) {
             File(datasetDir, name).delete()
         }

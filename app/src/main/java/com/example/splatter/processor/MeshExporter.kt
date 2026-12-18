@@ -83,10 +83,11 @@ object MeshExporter {
                 val names = ArrayList<String>()
                 names.add("model_mesh.obj")
                 if (File(datasetDir, "model_mesh.mtl").isFile && File(datasetDir, "model_mesh.obj").isFile) {
-                    val objText = File(datasetDir, "model_mesh.obj").readText()
-                    if (objText.lineSequence().any { it.trim().startsWith("mtllib ") }) {
-                        names.add("model_mesh.mtl")
+                    // Only the header can hold mtllib; do not read a huge OBJ into memory.
+                    val hasMtl = File(datasetDir, "model_mesh.obj").bufferedReader().useLines { lines ->
+                        lines.take(64).any { it.trim().startsWith("mtllib ") }
                     }
+                    if (hasMtl) names.add("model_mesh.mtl")
                 }
                 if (File(datasetDir, "space_texture.jpg").isFile) names.add("space_texture.jpg")
                 if (!File(datasetDir, names[0]).isFile) return@withContext false

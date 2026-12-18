@@ -662,7 +662,22 @@ class SpaceTextureAtlas private constructor(
                 chart.bestView = bestView
             }
 
-            // Assign each triangle: chart view if it sees it, else best view.
+            // Assign each triangle: chart view if it sees it, else the best
+            // nearby view. Camera positions are bucketed on a 2 m XZ grid so
+            // a fallback triangle only tests views in its 3x3 neighbourhood
+            // instead of every view (large scans have 300+ views).
+            val gridCell = 2f
+            val viewBuckets = HashMap<Long, ArrayList<Int>>()
+            fun bucketKey(cellX: Int, cellZ: Int): Long =
+                (cellX.toLong() shl 32) xor (cellZ.toLong() and 0xFFFFFFFFL)
+            for (v in 0 until viewCount) {
+                if (!metaOk[v]) continue
+                val px = views[v].pose[12]; val pz = views[v].pose[14]
+                if (!px.isFinite() || !pz.isFinite()) continue
+                val key = bucketKey(floor(px / gridCell).toInt(), floor(pz / gridCell).toInt())
+                viewBuckets.getOrPut(key) { ArrayList(4) }.add(v)
+            }
+            val candidates = IntArray(viewCount)
             val counts = IntArray(viewCount)
             val triAssigned = IntArray(triangleCount) { -1 }
             var assignedTotal = 0
@@ -676,9 +691,31 @@ class SpaceTextureAtlas private constructor(
                     chosen = chartView
                 } else {
                     var best = 0f
-                    for (v in 0 until viewCount) {
+                    val cellX = floor(cx / gridCell).toInt()
+                    val cellZ = floor(cz / gridCell).toInt()
+                    var candCount = 0
+                    for (dx in -1..1) {
+                        for (dz in -1..1) {
+                            val list = viewBuckets[bucketKey(cellX + dx, cellZ + dz)] ?: continue
+                            for (v in list) {
+                                if (candCount < candidates.size) candidates[candCount++] = v
+                            }
+                        }
+                    }
+                    for (i in 0 until candCount) {
+                        val v = candidates[i]
+                        if (v == chartView) continue
                         val s = scoreView(v, cx, cy, cz, nx, ny, nz)
                         if (s > best) { best = s; chosen = v }
+                    }
+                    if (chosen < 0) {
+                        // Nothing close sees it (for example a tall outdoor
+                        // wall): test every view before giving up.
+                        for (v in 0 until viewCount) {
+                            if (v == chartView) continue
+                            val s = scoreView(v, cx, cy, cz, nx, ny, nz)
+                            if (s > best) { best = s; chosen = v }
+                        }
                     }
                 }
                 triAssigned[f] = chosen

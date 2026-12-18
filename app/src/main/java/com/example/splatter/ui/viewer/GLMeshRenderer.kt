@@ -686,12 +686,20 @@ class GLMeshRenderer : GLSurfaceView.Renderer {
             GLES30.glAttachShader(this, tfShader)
             GLES30.glLinkProgram(this)
         }
-        texMvpHandle = GLES30.glGetUniformLocation(texProgram, "u_MVPMatrix")
-        texSamplerHandle = GLES30.glGetUniformLocation(texProgram, "u_Texture")
-        texCutawayHandle = GLES30.glGetUniformLocation(texProgram, "u_Cutaway")
-        texCutYHandle = GLES30.glGetUniformLocation(texProgram, "u_CutY")
-        texPosHandle = GLES30.glGetAttribLocation(texProgram, "a_Position")
-        texUvHandle = GLES30.glGetAttribLocation(texProgram, "a_TexCoord")
+        val texLinkStatus = IntArray(1)
+        GLES30.glGetProgramiv(texProgram, GLES30.GL_LINK_STATUS, texLinkStatus, 0)
+        if (texLinkStatus[0] == 0) {
+            Log.w(TAG, "Photo atlas shader link failed; using vertex colours")
+            GLES30.glDeleteProgram(texProgram)
+            texProgram = 0
+        } else {
+            texMvpHandle = GLES30.glGetUniformLocation(texProgram, "u_MVPMatrix")
+            texSamplerHandle = GLES30.glGetUniformLocation(texProgram, "u_Texture")
+            texCutawayHandle = GLES30.glGetUniformLocation(texProgram, "u_Cutaway")
+            texCutYHandle = GLES30.glGetUniformLocation(texProgram, "u_CutY")
+            texPosHandle = GLES30.glGetAttribLocation(texProgram, "a_Position")
+            texUvHandle = GLES30.glGetAttribLocation(texProgram, "a_TexCoord")
+        }
 
         // A new EGL context invalidates the old GL texture name.
         glTextureId = 0
