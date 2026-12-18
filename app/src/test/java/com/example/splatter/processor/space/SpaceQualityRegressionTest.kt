@@ -12,7 +12,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 class SpaceQualityRegressionTest {
@@ -67,6 +66,27 @@ class SpaceQualityRegressionTest {
         mesh.computeNormals()
         return mesh
     }
+
+    /** Long sideways wall: left triangle and right triangle share an edge. */
+    private fun longWallMesh(): TriangleMesh {
+        val positions = floatArrayOf(
+            -1f, 1f, 0f,
+            0f, 1f, 0f,
+            0f, -1f, 0f,
+            3f, 1f, 0f,
+            3f, -1f, 0f
+        )
+        val mesh = TriangleMesh(positions, FloatArray(15) { 0.5f }, intArrayOf(0, 1, 2, 1, 3, 4))
+        mesh.computeNormals()
+        return mesh
+    }
+
+    private fun wideViewMeta(pose: FloatArray): AtlasViewMeta = AtlasViewMeta(
+        pose = pose,
+        fx = 400f, fy = 400f, cx = 1000f, cy = 240f,
+        imgWidth = 2000, imgHeight = 480,
+        gainR = 1f, gainG = 1f, gainB = 1f
+    )
 
     /** Small wall above the centered 16:9 depth crop, facing camera at -Z. */
     private fun highWallMesh(): TriangleMesh {
@@ -249,6 +269,59 @@ class SpaceQualityRegressionTest {
     }
 
     @Test
+    fun `atlas reassigns a weak triangle in a chart to its own better view`() {
+        val mesh = longWallMesh()
+        val views = listOf(
+            wideViewMeta(cameraPoseAt(x = -0.5f, z = -1.6f)),
+            wideViewMeta(cameraPoseAt(x = 2f, z = -2.5f))
+        )
+        val builder = SpaceTextureAtlas.prepare(mesh, views, maxSize = 512)
+        assertNotNull(builder)
+        // The chart picks view 0. The far-right triangle is too oblique there,
+        // so the per-triangle fallback must pick view 1 instead of keeping 0.
+        assertEquals(listOf(0, 1), builder!!.viewsNeeded().toList())
+    }
+
+    @Test
+    fun `exposure gain ignores bright pixels outside the depth crop`() {
+        val pixels = IntArray(640 * 480) { i ->
+            val y = i / 640
+            if (y < 60 || y >= 420) 0xFFD0D0D0.toInt() else 0xFF505050.toInt()
+        }
+        val depth = ShortArray(160 * 90) { 1500 }
+        val gain = SpaceExposure.estimateGain(pixels, 640, 480, depth, 160, 90, sampleStep = 8)
+        assertTrue("dark in-crop pixels must drive the gain: ${gain.r}", gain.r > 1.2f)
+    }
+
+    @Test
+    fun `confidence loader validates saved dimensions and accepts legacy scans`() {
+        val dir = Files.createTempDirectory("space-confidence").toFile()
+        try {
+            val bytes = ByteArray(15) { (it * 7).toByte() }
+            File(dir, "confidence_42.raw").writeBytes(bytes)
+            File(dir, "confdims_42.txt").writeText("5,3")
+            assertTrue(
+                "matching dims should load",
+                loadConfidenceFile(dir, 42L, 5, 3)!!.contentEquals(bytes)
+            )
+            File(dir, "confdims_42.txt").writeText("3,5")
+            assertNull("swapped dims must be rejected", loadConfidenceFile(dir, 42L, 5, 3))
+            File(dir, "confdims_42.txt").delete()
+            assertTrue(
+                "legacy scan without confdims still loads",
+                loadConfidenceFile(dir, 42L, 5, 3)!!.contentEquals(bytes)
+            )
+            File(dir, "confdims_42.txt").writeText("bad,3")
+            assertNull("malformed dims must be rejected", loadConfidenceFile(dir, 42L, 5, 3))
+            File(dir, "confdims_42.txt").writeText("5,3")
+            assertNull("wrong byte count must be rejected", loadConfidenceFile(dir, 42L, 4, 3))
+            assertNull("missing mask returns null", loadConfidenceFile(dir, 99L, 5, 3))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `noisy surface groups into few charts and keeps a usable texel density`() {
         val mesh = noisyWallMesh()
         val builder = SpaceTextureAtlas.prepare(mesh, listOf(viewMeta()), maxSize = 512)
@@ -293,6 +366,20 @@ class SpaceQualityRegressionTest {
         val text = builder.build()
         assertTrue(text.contains("[capture]\nframes=12\n"))
         assertTrue(text.contains("[mesh]\ntriangles=2\n"))
+
+        val report = SpaceDiagnosticsReport()
+        report.scanTypeId = "multi_room"
+        report.frames = 10
+        report.failureReason = "no_depth_frames"
+        report.atlasStatus = "no_color_views"
+        report.recordGain(1.2f, 1.0f, 0.9f)
+        report.recordGain(1.1f, 1.05f, 0.95f)
+        val failedText = report.build()
+        assertTrue(failedText.contains("[result]\nstatus=failed\nreason=no_depth_frames\n"))
+        assertTrue(failedText.contains("[mesh]\navailable=false\n"))
+        assertTrue(failedText.contains("atlas_status=no_color_views\n"))
+        assertTrue(failedText.contains("gain_r_min=1.1\n"))
+        assertTrue(failedText.contains("gain_b_max=0.95\n"))
 
         val dir = Files.createTempDirectory("space-diagnostics").toFile()
         try {

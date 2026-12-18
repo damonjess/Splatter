@@ -74,7 +74,6 @@ object SpaceReconstructor {
 
     private class PreparedDepth(
         val frame: DepthFrame,
-        val intrinsics: DepthIntrinsics,
         val confidenceUsed: Boolean,
         val validFraction: Float
     )
@@ -93,6 +92,9 @@ object SpaceReconstructor {
         onProgress: (FrameProcessor.ProcessingProgress) -> Unit
     ): Result? = withContext(Dispatchers.IO) {
         val config = SpaceConfigs.forType(scanType)
+        val report = SpaceDiagnosticsReport()
+        report.scanTypeId = scanType.id
+        report.durationMs = durationMs
         onProgress(FrameProcessor.ProcessingProgress("Scanning captured frames...", 4, 0))
 
         if (!datasetDir.exists() || !datasetDir.isDirectory) {
@@ -112,7 +114,10 @@ object SpaceReconstructor {
         }
 
         val frames = enumerateFrames(datasetDir)
+        report.frames = frames.size
         if (frames.isEmpty()) {
+            report.failureReason = "no_usable_frames"
+            SpaceDiagnostics.save(datasetDir, report.build())
             Log.w(TAG, "No usable pose+rgb frames found in ${datasetDir.absolutePath}")
             return@withContext null
         }
@@ -133,12 +138,18 @@ object SpaceReconstructor {
             outlierDetails.add("${cur.timestamp}:${(step * 100).toInt()}cm/${rot.toInt()}deg/" +
                 "${cur.timestamp - prev.timestamp}ms")
         }
+        report.motionOutliers = motionOutliers.size
+        report.motionOutlierDetails = outlierDetails.joinToString("; ")
         val usableFrames = frames.filterIndexed { idx, _ -> idx !in motionOutliers }
         val allDepthFramesRaw = frames.filter { it.hasDepth(datasetDir) }
         val depthFrames = usableFrames.filter { it.hasDepth(datasetDir) }
-        if (depthFrames.isEmpty()) {
-            Log.w(TAG, "No depth frames found in ${datasetDir.absolutePath}")
-            return@withContext null
+        report.framesWithDepth = allDepthFramesRaw.size
+        report.framesMissingDepth = frames.size - allDepthFramesRaw.size
+        report.framesMissingConfidence = allDepthFramesRaw.count {
+            !File(datasetDir, "confidence_${it.timestamp}.raw").isFile
+        }
+        report.confidenceDimsFiles = allDepthFramesRaw.count {
+            File(datasetDir, "confdims_${it.timestamp}.txt").isFile
         }
 
         // Map each frame to the previous saved depth frame (even a frame later
@@ -169,16 +180,23 @@ object SpaceReconstructor {
             val gap = frames[i].timestamp - frames[i - 1].timestamp
             if (gap > maxFrameGapMs) maxFrameGapMs = gap
         }
+        report.pathLengthM = pathLength
+        report.maxFrameStepM = maxFrameStep
+        report.maxFrameRotationDeg = maxFrameRotation
+        report.maxFrameGapMs = maxFrameGapMs
         var maxDepthGapMs = 0L
         for (i in 1 until depthFrames.size) {
             val gap = depthFrames[i].timestamp - depthFrames[i - 1].timestamp
             if (gap > maxDepthGapMs) maxDepthGapMs = gap
         }
-        val missingDepthFrames = frames.size - allDepthFramesRaw.size
-        val missingConfidenceFrames = allDepthFramesRaw.count {
-            !File(datasetDir, "confidence_${it.timestamp}.raw").isFile
+        report.maxDepthGapMs = maxDepthGapMs
+        if (depthFrames.isEmpty()) {
+            report.failureReason = "no_depth_frames"
+            SpaceDiagnostics.save(datasetDir, report.build())
+            Log.w(TAG, "No depth frames found in ${datasetDir.absolutePath}")
+            return@withContext null
         }
-        val firstDepthIntrinsics = depthFrames.firstNotNullOfOrNull { frame ->
+        report.depthIntrinsics = depthFrames.firstNotNullOfOrNull { frame ->
             val depth = loadDepth(datasetDir, frame.timestamp) ?: return@firstNotNullOfOrNull null
             DepthIntrinsics.fromImage(
                 frame.fx, frame.fy, frame.cx, frame.cy,
@@ -193,7 +211,11 @@ object SpaceReconstructor {
         val colorFrames = selectFrames(
             usableFrames, config.maxColorViews, config.keyframeTranslationM * 0.8f, config.keyframeRotationDeg * 0.8f
         )
+        report.geometryFramesSelected = geometryFrames.size
+        report.colorViewsSelected = colorFrames.size
         if (geometryFrames.isEmpty()) {
+            report.failureReason = "no_geometry_keyframes"
+            SpaceDiagnostics.save(datasetDir, report.build())
             Log.w(TAG, "No geometry keyframes selected")
             return@withContext null
         }
@@ -237,8 +259,11 @@ object SpaceReconstructor {
             }
             val prepared = prepareDepth(datasetDir, frame, config, median = true)
             if (prepared == null) {
-                val depthExists = frame.hasDepth(datasetDir)
-                if (depthExists) fusionSkippedIntrinsics++ else fusionLoadFailures++
+                // prepareDepth returns null only for a read failure or invalid
+                // image/depth dimensions or intrinsics. Keep those separate in
+                // the report; re-reading only happens on this rare error path.
+                if (loadDepth(datasetDir, frame.timestamp) == null) fusionLoadFailures++
+                else fusionSkippedIntrinsics++
                 continue
             }
             val currentDepth = prepared.frame
@@ -306,24 +331,54 @@ object SpaceReconstructor {
             )
         }
 
+        report.geometryFramesFused = fusedFrames
+        report.geometrySkippedOverlap = fusionSkippedOverlap
+        report.geometrySkippedIntrinsics = fusionSkippedIntrinsics
+        report.geometryLoadFailed = fusionLoadFailures
+        report.confidenceFramesUsed = confidenceUsedFrames
+        report.confidenceFramesMissing = confidenceMissingFrames
+        report.overlapChecks = overlapChecks
+        report.overlapMedians.addAll(overlapMedians)
+        report.overlapInliers.addAll(overlapInliers)
+        for (i in report.strideCounts.indices) report.strideCounts[i] = strideCounts[i]
+        report.minValidDepthFraction = minValidDepthFraction
+        report.quadsEvaluated = quadsEvaluated
+        report.fullQuadsEmitted = fullQuadsEmitted
+        report.partialQuadsEmitted = partialQuadsEmitted
+        report.quadsMissingDepth = quadsMissingDepth
+        report.quadsOutOfRange = quadsOutOfRange
+        report.quadsDepthJump = quadsDepthJump
+        report.quadsAlreadyCovered = quadsAlreadyCovered
+
         var mesh = fuser.buildMesh()
-        val rawTriangleCount = mesh.triangleCount
-        val rawVertexCount = mesh.vertexCount
+        report.rawTriangleCount = mesh.triangleCount
+        report.rawVertexCount = mesh.vertexCount
         if (mesh.triangleCount == 0) {
+            report.failureReason = "empty_fused_mesh"
+            SpaceDiagnostics.save(datasetDir, report.build())
             Log.w(TAG, "Space mesh came out empty")
             return@withContext null
         }
 
         onProgress(FrameProcessor.ProcessingProgress("Cleaning and smoothing mesh...", 57, mesh.vertexCount))
         mesh = SpaceMeshCleaner.clean(mesh, config.minComponentTriangles)
-        if (mesh.triangleCount == 0) return@withContext null
+        if (mesh.triangleCount == 0) {
+            report.failureReason = "empty_cleaned_mesh"
+            SpaceDiagnostics.save(datasetDir, report.build())
+            return@withContext null
+        }
         // Drop floating fragments relative to the whole capture (for example a
         // stray 2,000-triangle island beside a 700,000-triangle room).
         mesh = SpaceMeshCleaner.keepMainComponents(mesh, minTriangles = 160, minFraction = 0.01f)
-        if (mesh.triangleCount == 0) return@withContext null
+        if (mesh.triangleCount == 0) {
+            report.failureReason = "empty_main_components"
+            SpaceDiagnostics.save(datasetDir, report.build())
+            return@withContext null
+        }
         mesh.laplacianSmooth(iterations = config.smoothingIterations.coerceAtLeast(0), alpha = config.smoothingAlpha)
         mesh.computeNormals()
         val meshStats = SpaceMeshStats.summarize(mesh)
+        report.meshStats = meshStats
 
         val stats = SpaceCaptureStatsStore.load(datasetDir)
 
@@ -361,6 +416,7 @@ object SpaceReconstructor {
             val depth = loadDepth(datasetDir, frame.timestamp)
             val gain = estimateGain(datasetDir, frame, depth)
             colorViews.add(ColorView(frame, depth, gain))
+            report.recordGain(gain.r, gain.g, gain.b)
             if (index % 20 == 0) {
                 onProgress(
                     FrameProcessor.ProcessingProgress(
@@ -376,11 +432,9 @@ object SpaceReconstructor {
         var atlasResult: TextureAtlasResult? = null
         var jpegBytes: ByteArray? = null
         var meshBaked = false
-        var atlasPrepared = false
-        var atlasNeededViews = 0
-        var atlasAssignedViews = 0
 
         if (colorViews.isNotEmpty()) {
+            report.atlasStatus = "prepare_returned_null"
             try {
                 val metas = colorViews.map { view ->
                     AtlasViewMeta(
@@ -396,9 +450,10 @@ object SpaceReconstructor {
                 }
                 val builder = SpaceTextureAtlas.prepare(mesh, metas, config.atlasMaxSize)
                 if (builder != null) {
-                    atlasPrepared = true
+                    report.atlasPrepared = true
+                    report.atlasStatus = "incomplete"
                     val needed = builder.viewsNeeded()
-                    atlasNeededViews = needed.size
+                    report.atlasNeededViews = needed.size
                     for ((k, viewIndex) in needed.withIndex()) {
                         ensureActive()
                         onProgress(
@@ -419,35 +474,46 @@ object SpaceReconstructor {
                         }
                     }
                     val result = builder.finish()
-                    atlasAssignedViews = result.assignedViewCount
+                    report.atlasMetrics = result
+                    report.atlasAssignedViews = result.assignedViewCount
                     if (result.valid) {
                         val encoded = encodeAtlasJpeg(result)
                         if (encoded != null) {
                             jpegBytes = encoded
                             atlasResult = result
                             meshBaked = true
+                            report.atlasStatus = "atlas"
+                            report.textureMode = "atlas"
                             File(datasetDir, TEXTURE_FILENAME).writeBytes(encoded)
                             SpaceUvStore.save(datasetDir, result.cornerUvs)
                         } else {
+                            report.atlasStatus = "jpeg_encode_failed"
                             Log.w(TAG, "Atlas JPEG encode failed; using vertex colours")
                         }
                     } else {
+                        report.atlasStatus = "coverage_too_low"
                         Log.w(TAG, "Atlas painted too few triangles (${result.paintedTriangles}/${result.totalTriangles}); using vertex colours")
                     }
                 }
             } catch (e: Exception) {
+                report.atlasStatus = "exception"
+                report.atlasError = e.message ?: e.javaClass.simpleName
                 Log.w(TAG, "Texture atlas failed (${e.message}); using vertex colours")
                 atlasResult = null
                 jpegBytes = null
             } catch (oom: OutOfMemoryError) {
+                report.atlasStatus = "out_of_memory"
                 Log.w(TAG, "Texture atlas ran out of memory; using vertex colours")
                 System.gc()
                 atlasResult = null
                 jpegBytes = null
             }
+        } else {
+            report.atlasStatus = "no_color_views"
         }
 
         if (!meshBaked && colorViews.isNotEmpty()) {
+            report.textureMode = "vertex_colors"
             val baker = MeshColorBaker(mesh, sharpColors = true)
             for ((index, view) in colorViews.withIndex()) {
                 ensureActive()
@@ -491,6 +557,7 @@ object SpaceReconstructor {
             baker.applyTo(mesh)
         } else if (!meshBaked) {
             // No RGB photos: neutral clay colours, geometry is still usable.
+            report.textureMode = "neutral_clay"
             val colors = mesh.colors
             for (i in colors.indices) colors[i] = 0.62f
         }
@@ -548,124 +615,16 @@ object SpaceReconstructor {
         }
 
         // ---- diagnostics ----
-        try {
-            val diag = SpaceDiagnosticsBuilder()
-            diag.section("capture")
-            diag.line("scan_type", scanType.id)
-            diag.line("duration_ms", durationMs)
-            diag.line("frames", frames.size)
-            diag.line("frames_with_depth", allDepthFramesRaw.size)
-            diag.line("frames_missing_depth", missingDepthFrames)
-            diag.line("frames_missing_confidence", missingConfidenceFrames)
-            diag.line("max_frame_gap_ms", maxFrameGapMs)
-            diag.line("max_depth_gap_ms", maxDepthGapMs)
-            diag.line("geometry_frames_selected", geometryFrames.size)
-            diag.line("geometry_frames_fused", fusedFrames)
-            diag.line("geometry_frames_skipped_overlap", fusionSkippedOverlap)
-            diag.line("geometry_frames_skipped_intrinsics", fusionSkippedIntrinsics)
-            diag.line("geometry_frames_load_failed", fusionLoadFailures)
-            diag.line("color_views_selected", colorFrames.size)
-            diag.line("confidence_frames_used", confidenceUsedFrames)
-            diag.line("confidence_frames_missing", confidenceMissingFrames)
-            val confidenceDimsFiles = allDepthFramesRaw.count {
-                File(datasetDir, "confdims_${it.timestamp}.txt").isFile
-            }
-            diag.line("confidence_dims_files", confidenceDimsFiles)
-            firstDepthIntrinsics?.let { intr ->
-                diag.line("image_size", "${intr.imageWidth}x${intr.imageHeight}")
-                diag.line("depth_size", "${intr.depthWidth}x${intr.depthHeight}")
-                diag.line("depth_image_to_depth_scale", intr.imageToDepthScale)
-                diag.line("depth_fx", intr.fx)
-                diag.line("depth_fy", intr.fy)
-                diag.line("depth_cx", intr.cx)
-                diag.line("depth_cy", intr.cy)
-                diag.line("depth_crop_left_px", (intr.imageWidth - intr.depthWidth / intr.imageToDepthScale) * 0.5f)
-                diag.line("depth_crop_top_px", (intr.imageHeight - intr.depthHeight / intr.imageToDepthScale) * 0.5f)
-            }
-
-            diag.section("tracking")
-            diag.line("path_length_m", pathLength)
-            diag.line("max_frame_step_m", maxFrameStep)
-            diag.line("max_frame_rotation_deg", maxFrameRotation)
-            diag.line("motion_outliers", motionOutliers.size)
-            if (outlierDetails.isNotEmpty()) {
-                diag.line("motion_outlier_details", outlierDetails.joinToString("; "))
-            }
-            diag.line("depth_overlap_checks", overlapChecks)
-            diag.line("depth_overlap_median_cm", medianOf(overlapMedians) * 100f)
-            diag.line("depth_overlap_max_cm", (overlapMedians.maxOrNull() ?: 0f) * 100f)
-            diag.line("depth_overlap_min_inliers_pct", (overlapInliers.minOrNull() ?: 0f) * 100f)
-
-            diag.section("fusion")
-            diag.line("min_valid_depth_fraction", minValidDepthFraction)
-            diag.line("stride_counts", strideCounts.withIndex().filter { it.value > 0 }
-                .joinToString(",") { "${it.index}:${it.value}" })
-            diag.line("quads_evaluated", quadsEvaluated)
-            diag.line("full_quads_emitted", fullQuadsEmitted)
-            diag.line("partial_quads_emitted", partialQuadsEmitted)
-            diag.line("quads_missing_depth", quadsMissingDepth)
-            diag.line("quads_out_of_range", quadsOutOfRange)
-            diag.line("quads_depth_jump", quadsDepthJump)
-            diag.line("quads_already_covered", quadsAlreadyCovered)
-            diag.line("raw_triangles", rawTriangleCount)
-            diag.line("raw_vertices", rawVertexCount)
-
-            diag.section("mesh")
-            diag.line("triangles", meshStats.triangles)
-            diag.line("vertices", meshStats.vertices)
-            diag.line("unique_positions", meshStats.uniquePositions)
-            diag.line("boundary_edges", meshStats.boundaryEdges)
-            diag.line("manifold_edges", meshStats.manifoldEdges)
-            diag.line("non_manifold_edges", meshStats.nonManifoldEdges)
-            diag.line("connected_components", meshStats.connectedComponents)
-            diag.line("surface_area_m2", meshStats.surfaceAreaM2)
-            diag.line("bbox_min", "${meshStats.bboxMinX},${meshStats.bboxMinY},${meshStats.bboxMinZ}")
-            diag.line("bbox_max", "${meshStats.bboxMaxX},${meshStats.bboxMaxY},${meshStats.bboxMaxZ}")
-
-            diag.section("texture")
-            diag.line("mode", if (atlasResult != null) "atlas" else "vertex_colors")
-            diag.line("atlas_prepared", atlasPrepared)
-            diag.line("views_needed", atlasNeededViews)
-            diag.line("views_assigned", atlasAssignedViews)
-            val gains = colorViews.map { it.gain }
-            diag.line("gain_r_min", gains.minOfOrNull { it.r } ?: 1f)
-            diag.line("gain_r_max", gains.maxOfOrNull { it.r } ?: 1f)
-            diag.line("gain_g_min", gains.minOfOrNull { it.g } ?: 1f)
-            diag.line("gain_g_max", gains.maxOfOrNull { it.g } ?: 1f)
-            diag.line("gain_b_min", gains.minOfOrNull { it.b } ?: 1f)
-            diag.line("gain_b_max", gains.maxOfOrNull { it.b } ?: 1f)
-            val atlas = atlasResult
-            if (atlas != null) {
-                diag.line("atlas_size", "${atlas.width}x${atlas.height}")
-                diag.line("charts", atlas.chartCount)
-                diag.line("painted_triangles", atlas.paintedTriangles)
-                diag.line("total_triangles", atlas.totalTriangles)
-                diag.line("painted_texels", atlas.paintedTexels)
-                diag.line("chart_triangle_texels", atlas.chartTriangleTexels)
-                val atlasTexels = (atlas.width.toLong() * atlas.height).coerceAtLeast(1L).toFloat()
-                diag.line("painted_texels_pct", atlas.paintedTexels / atlasTexels * 100f)
-                diag.line("chart_texel_fill_pct", atlas.chartTriangleTexels / atlasTexels * 100f)
-                if (meshStats.surfaceAreaM2 > 0f) {
-                    diag.line(
-                        "density_px_per_m",
-                        kotlin.math.sqrt(atlas.chartTriangleTexels / meshStats.surfaceAreaM2)
-                    )
-                }
-            }
-            diag.line("textured_obj", texturedObj)
-            diag.line("textured_glb", texturedGlb)
-
-            val report = diag.build()
-            SpaceDiagnostics.save(datasetDir, report)
-            Log.i(
-                TAG,
-                "Space diagnostics: ${meshStats.triangles} tris, ${meshStats.uniquePositions} unique verts, " +
-                    "${atlasResult?.chartCount ?: 0} charts, " +
-                    "${overlapMedians.size} overlap checks"
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not build Space diagnostics: ${e.message}")
-        }
+        report.texturedObj = texturedObj
+        report.texturedGlb = texturedGlb
+        report.failureReason = "ok"
+        SpaceDiagnostics.save(datasetDir, report.build())
+        Log.i(
+            TAG,
+            "Space diagnostics: ${meshStats.triangles} tris, ${meshStats.uniquePositions} unique verts, " +
+                "${report.atlasMetrics?.chartCount ?: 0} charts, " +
+                "${report.overlapMedians.size} overlap checks"
+        )
 
         // ---- metadata ----
         val metadata = SpaceMetadata(
@@ -786,7 +745,7 @@ object SpaceReconstructor {
         median: Boolean
     ): PreparedDepth? {
         val depth = loadDepth(datasetDir, frame.timestamp) ?: return null
-        val confidence = loadConfidence(datasetDir, frame.timestamp, depth.width, depth.height)
+        val confidence = loadConfidenceFile(datasetDir, frame.timestamp, depth.width, depth.height)
         if (confidence != null) {
             PhotogrammetryProcessor.maskLowConfidenceDepth(
                 depth.values, confidence, config.confidenceThreshold
@@ -820,17 +779,9 @@ object SpaceReconstructor {
                 cx = intrinsics.cx,
                 cy = intrinsics.cy
             ),
-            intrinsics = intrinsics,
             confidenceUsed = confidence != null,
             validFraction = validFraction
         )
-    }
-
-    private fun medianOf(values: List<Float>): Float {
-        if (values.isEmpty()) return 0f
-        val sorted = values.toFloatArray()
-        sorted.sort()
-        return sorted[sorted.size / 2]
     }
 
     private fun angleBetweenDegrees(a: FloatArray, b: FloatArray): Float {
@@ -875,26 +826,6 @@ object SpaceReconstructor {
             DepthData(array, w, h)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to load depth for $timestamp: ${e.message}")
-            null
-        }
-    }
-
-    private fun loadConfidence(datasetDir: File, timestamp: Long, width: Int, height: Int): ByteArray? {
-        val file = File(datasetDir, "confidence_$timestamp.raw")
-        if (!file.isFile) return null
-        return try {
-            val dimsFile = File(datasetDir, "confdims_$timestamp.txt")
-            if (dimsFile.isFile) {
-                val parts = dimsFile.readText().trim().split(",")
-                if (parts.size >= 2) {
-                    val cw = parts[0].trim().toIntOrNull() ?: return null
-                    val ch = parts[1].trim().toIntOrNull() ?: return null
-                    if (cw != width || ch != height) return null
-                }
-            }
-            val bytes = file.readBytes()
-            if (bytes.size == width * height) bytes else null
-        } catch (_: Exception) {
             null
         }
     }

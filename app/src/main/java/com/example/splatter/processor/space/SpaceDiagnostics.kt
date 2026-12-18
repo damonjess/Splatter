@@ -1,5 +1,6 @@
 package com.example.splatter.processor.space
 
+import com.example.splatter.processor.DepthIntrinsics
 import com.example.splatter.processor.mesh.TriangleMesh
 import java.io.File
 import kotlin.math.sqrt
@@ -33,6 +34,253 @@ object SpaceDiagnostics {
             File(datasetDir, FILENAME).writeText(text)
         } catch (_: Exception) {
         }
+    }
+}
+
+/**
+ * Collects stage counters while a reconstruction runs and formats the report.
+ * [build] works on every exit path, so a failed run still shows whether
+ * capture, tracking, fusion, meshing or texturing stopped it.
+ */
+class SpaceDiagnosticsReport {
+    var failureReason: String = "in_progress"
+
+    // capture
+    var scanTypeId: String = ""
+    var durationMs: Long = 0L
+    var frames: Int = 0
+    var framesWithDepth: Int = 0
+    var framesMissingDepth: Int = 0
+    var framesMissingConfidence: Int = 0
+    var confidenceDimsFiles: Int = 0
+    var maxFrameGapMs: Long = 0L
+    var maxDepthGapMs: Long = 0L
+    var geometryFramesSelected: Int = 0
+    var geometryFramesFused: Int = 0
+    var geometrySkippedOverlap: Int = 0
+    var geometrySkippedIntrinsics: Int = 0
+    var geometryLoadFailed: Int = 0
+    var colorViewsSelected: Int = 0
+    var confidenceFramesUsed: Int = 0
+    var confidenceFramesMissing: Int = 0
+    var depthIntrinsics: DepthIntrinsics? = null
+
+    // tracking
+    var pathLengthM: Float = 0f
+    var maxFrameStepM: Float = 0f
+    var maxFrameRotationDeg: Float = 0f
+    var motionOutliers: Int = 0
+    var motionOutlierDetails: String = ""
+    var overlapChecks: Int = 0
+    val overlapMedians = ArrayList<Float>()
+    val overlapInliers = ArrayList<Float>()
+
+    // fusion
+    var minValidDepthFraction: Float = 1f
+    val strideCounts = IntArray(9)
+    var quadsEvaluated: Int = 0
+    var fullQuadsEmitted: Int = 0
+    var partialQuadsEmitted: Int = 0
+    var quadsMissingDepth: Int = 0
+    var quadsOutOfRange: Int = 0
+    var quadsDepthJump: Int = 0
+    var quadsAlreadyCovered: Int = 0
+    var rawTriangleCount: Int = 0
+    var rawVertexCount: Int = 0
+
+    // mesh + texture
+    var meshStats: SpaceMeshStats.Summary? = null
+    var textureMode: String = "not_started"
+    var atlasStatus: String = "not_started"
+    var atlasError: String = ""
+    var atlasPrepared: Boolean = false
+    var atlasNeededViews: Int = 0
+    var atlasAssignedViews: Int = 0
+    var atlasMetrics: TextureAtlasResult? = null
+    private var gainCount = 0
+    private var gainRMin = 1f
+    private var gainRMax = 1f
+    private var gainGMin = 1f
+    private var gainGMax = 1f
+    private var gainBMin = 1f
+    private var gainBMax = 1f
+    var texturedObj: Boolean = false
+    var texturedGlb: Boolean = false
+
+    fun recordGain(r: Float, g: Float, b: Float) {
+        if (gainCount == 0) {
+            gainRMin = r; gainRMax = r
+            gainGMin = g; gainGMax = g
+            gainBMin = b; gainBMax = b
+        } else {
+            if (r < gainRMin) gainRMin = r
+            if (r > gainRMax) gainRMax = r
+            if (g < gainGMin) gainGMin = g
+            if (g > gainGMax) gainGMax = g
+            if (b < gainBMin) gainBMin = b
+            if (b > gainBMax) gainBMax = b
+        }
+        gainCount++
+    }
+
+    fun build(): String {
+        val diag = SpaceDiagnosticsBuilder()
+        diag.section("result")
+        diag.line("status", if (failureReason == "ok") "ok" else "failed")
+        diag.line("reason", failureReason)
+
+        diag.section("capture")
+        diag.line("scan_type", scanTypeId)
+        diag.line("duration_ms", durationMs)
+        diag.line("frames", frames)
+        diag.line("frames_with_depth", framesWithDepth)
+        diag.line("frames_missing_depth", framesMissingDepth)
+        diag.line("frames_missing_confidence", framesMissingConfidence)
+        diag.line("confidence_dims_files", confidenceDimsFiles)
+        diag.line("max_frame_gap_ms", maxFrameGapMs)
+        diag.line("max_depth_gap_ms", maxDepthGapMs)
+        diag.line("geometry_frames_selected", geometryFramesSelected)
+        diag.line("geometry_frames_fused", geometryFramesFused)
+        diag.line("geometry_frames_skipped_overlap", geometrySkippedOverlap)
+        diag.line("geometry_frames_skipped_intrinsics", geometrySkippedIntrinsics)
+        diag.line("geometry_frames_load_failed", geometryLoadFailed)
+        diag.line("color_views_selected", colorViewsSelected)
+        diag.line("confidence_frames_used", confidenceFramesUsed)
+        diag.line("confidence_frames_missing", confidenceFramesMissing)
+        depthIntrinsics?.let { intr ->
+            diag.line("image_size", "${intr.imageWidth}x${intr.imageHeight}")
+            diag.line("depth_size", "${intr.depthWidth}x${intr.depthHeight}")
+            diag.line("depth_image_to_depth_scale", intr.imageToDepthScale)
+            diag.line("depth_fx", intr.fx)
+            diag.line("depth_fy", intr.fy)
+            diag.line("depth_cx", intr.cx)
+            diag.line("depth_cy", intr.cy)
+            diag.line("depth_crop_left_px", (intr.imageWidth - intr.depthWidth / intr.imageToDepthScale) * 0.5f)
+            diag.line("depth_crop_top_px", (intr.imageHeight - intr.depthHeight / intr.imageToDepthScale) * 0.5f)
+        }
+
+        diag.section("tracking")
+        diag.line("path_length_m", pathLengthM)
+        diag.line("max_frame_step_m", maxFrameStepM)
+        diag.line("max_frame_rotation_deg", maxFrameRotationDeg)
+        diag.line("motion_outliers", motionOutliers)
+        if (motionOutlierDetails.isNotEmpty()) {
+            diag.line("motion_outlier_details", motionOutlierDetails)
+        }
+        diag.line("depth_overlap_checks", overlapChecks)
+        diag.line("depth_overlap_median_cm", medianOf(overlapMedians) * 100f)
+        diag.line("depth_overlap_max_cm", (overlapMedians.maxOrNull() ?: 0f) * 100f)
+        diag.line("depth_overlap_min_inliers_pct", (overlapInliers.minOrNull() ?: 0f) * 100f)
+
+        diag.section("fusion")
+        diag.line("min_valid_depth_fraction", minValidDepthFraction)
+        diag.line(
+            "stride_counts",
+            strideCounts.withIndex().filter { it.value > 0 }
+                .joinToString(",") { "${it.index}:${it.value}" }
+        )
+        diag.line("quads_evaluated", quadsEvaluated)
+        diag.line("full_quads_emitted", fullQuadsEmitted)
+        diag.line("partial_quads_emitted", partialQuadsEmitted)
+        diag.line("quads_missing_depth", quadsMissingDepth)
+        diag.line("quads_out_of_range", quadsOutOfRange)
+        diag.line("quads_depth_jump", quadsDepthJump)
+        diag.line("quads_already_covered", quadsAlreadyCovered)
+        diag.line("raw_triangles", rawTriangleCount)
+        diag.line("raw_vertices", rawVertexCount)
+
+        diag.section("mesh")
+        val mesh = meshStats
+        if (mesh != null) {
+            diag.line("triangles", mesh.triangles)
+            diag.line("vertices", mesh.vertices)
+            diag.line("unique_positions", mesh.uniquePositions)
+            diag.line("boundary_edges", mesh.boundaryEdges)
+            diag.line("manifold_edges", mesh.manifoldEdges)
+            diag.line("non_manifold_edges", mesh.nonManifoldEdges)
+            diag.line("connected_components", mesh.connectedComponents)
+            diag.line("surface_area_m2", mesh.surfaceAreaM2)
+            diag.line("bbox_min", "${mesh.bboxMinX},${mesh.bboxMinY},${mesh.bboxMinZ}")
+            diag.line("bbox_max", "${mesh.bboxMaxX},${mesh.bboxMaxY},${mesh.bboxMaxZ}")
+        } else {
+            diag.line("available", false)
+        }
+
+        diag.section("texture")
+        diag.line("mode", textureMode)
+        diag.line("atlas_status", atlasStatus)
+        if (atlasError.isNotEmpty()) diag.line("atlas_error", atlasError)
+        diag.line("atlas_prepared", atlasPrepared)
+        diag.line("views_needed", atlasNeededViews)
+        diag.line("views_assigned", atlasAssignedViews)
+        if (gainCount > 0) {
+            diag.line("gain_r_min", gainRMin)
+            diag.line("gain_r_max", gainRMax)
+            diag.line("gain_g_min", gainGMin)
+            diag.line("gain_g_max", gainGMax)
+            diag.line("gain_b_min", gainBMin)
+            diag.line("gain_b_max", gainBMax)
+        } else {
+            diag.line("gain_r_min", 1f)
+            diag.line("gain_r_max", 1f)
+            diag.line("gain_g_min", 1f)
+            diag.line("gain_g_max", 1f)
+            diag.line("gain_b_min", 1f)
+            diag.line("gain_b_max", 1f)
+        }
+        val atlas = atlasMetrics
+        if (atlas != null) {
+            diag.line("atlas_size", "${atlas.width}x${atlas.height}")
+            diag.line("charts", atlas.chartCount)
+            diag.line("painted_triangles", atlas.paintedTriangles)
+            diag.line("total_triangles", atlas.totalTriangles)
+            diag.line("painted_texels", atlas.paintedTexels)
+            diag.line("chart_triangle_texels", atlas.chartTriangleTexels)
+            val atlasTexels = (atlas.width.toLong() * atlas.height).coerceAtLeast(1L).toFloat()
+            diag.line("painted_texels_pct", atlas.paintedTexels / atlasTexels * 100f)
+            diag.line("chart_texel_fill_pct", atlas.chartTriangleTexels / atlasTexels * 100f)
+            if (mesh != null && mesh.surfaceAreaM2 > 0f) {
+                diag.line(
+                    "density_px_per_m",
+                    sqrt(atlas.chartTriangleTexels / mesh.surfaceAreaM2)
+                )
+            }
+        }
+        diag.line("textured_obj", texturedObj)
+        diag.line("textured_glb", texturedGlb)
+        return diag.build()
+    }
+
+    private fun medianOf(values: List<Float>): Float {
+        if (values.isEmpty()) return 0f
+        val sorted = values.toFloatArray()
+        sorted.sort()
+        return sorted[sorted.size / 2]
+    }
+}
+
+/**
+ * Loads a saved confidence mask and validates optional saved dimensions.
+ * Scans saved before confdims files existed still load when byte count
+ * matches the depth image.
+ */
+internal fun loadConfidenceFile(datasetDir: File, timestamp: Long, width: Int, height: Int): ByteArray? {
+    val file = File(datasetDir, "confidence_$timestamp.raw")
+    if (!file.isFile) return null
+    return try {
+        val dimsFile = File(datasetDir, "confdims_$timestamp.txt")
+        if (dimsFile.isFile) {
+            val parts = dimsFile.readText().trim().split(",")
+            if (parts.size >= 2) {
+                val cw = parts[0].trim().toIntOrNull() ?: return null
+                val ch = parts[1].trim().toIntOrNull() ?: return null
+                if (cw != width || ch != height) return null
+            }
+        }
+        val bytes = file.readBytes()
+        if (bytes.size == width * height) bytes else null
+    } catch (_: Exception) {
+        null
     }
 }
 
