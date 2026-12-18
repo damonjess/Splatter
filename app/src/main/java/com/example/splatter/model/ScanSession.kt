@@ -20,11 +20,15 @@ data class ScanSession(
     /** 360° panorama JPEG, when this scan was captured in 360 Photo mode. */
     var panoramaFilePath: String? = null,
     /** Measured floor plan text, when this scan was captured in Room Map mode. */
-    var roomPlanFilePath: String? = null
+    var roomPlanFilePath: String? = null,
+    /** Saved Space summary (`space_meta.txt`), when this is a Space scan. */
+    var spaceMetaFilePath: String? = null
 ) {
+    val isSpace: Boolean get() = scanMode == ScanMode.SPACE
     fun getDatasetDir(): File = File(datasetDirPath)
     fun getPanoramaFile(): File? = panoramaFilePath?.let { File(it) }
     fun getRoomPlanFile(): File? = roomPlanFilePath?.let { File(it) }
+    fun getSpaceMetaFile(): File? = spaceMetaFilePath?.let { File(it) }
     fun getPlyFile(): File? = plyFilePath?.let { File(it) }
     fun getSplatFile(): File? = splatFilePath?.let { File(it) }
     fun getMeshFile(): File? = meshFilePath?.let { File(it) }

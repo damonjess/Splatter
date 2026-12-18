@@ -191,4 +191,80 @@ object MeshIo {
             writer.flush()
         }
     }
+
+    /** Writes an OBJ material that points at [textureFileName] (a JPEG/PNG). */
+    fun writeMtl(textureFileName: String, out: OutputStream) {
+        BufferedOutputStream(out).use { bos ->
+            val writer = bos.writer(Charsets.US_ASCII)
+            writer.append("# Splatter Space material\n")
+            writer.append("newmtl splatter_photo\n")
+            writer.append("Ka 0.200 0.200 0.200\n")
+            writer.append("Kd 1.000 1.000 1.000\n")
+            writer.append("Ks 0.000 0.000 0.000\n")
+            writer.append("d 1.000\n")
+            writer.append("illum 1\n")
+            writer.append("map_Kd ").append(textureFileName).append('\n')
+            writer.flush()
+        }
+    }
+
+    /**
+     * Writes a textured Wavefront OBJ. [cornerUvs] has six floats per
+     * triangle (u0,v0,u1,v1,u2,v2) with v=0 at the top of the atlas image;
+     * OBJ's v axis points up, so v is flipped when written. The material is
+     * named in [mtlFileName] and must be written next to the OBJ with
+     * [writeMtl].
+     */
+    fun writeObjTextured(
+        mesh: TriangleMesh,
+        cornerUvs: FloatArray,
+        mtlFileName: String,
+        out: OutputStream
+    ) {
+        val triCount = mesh.triangleCount
+        require(cornerUvs.size >= triCount * 6) { "cornerUvs too small" }
+        BufferedOutputStream(out).use { bos ->
+            val writer = bos.writer(Charsets.US_ASCII)
+            writer.append("# Splatter Space Mesh\n")
+            writer.append("mtllib ").append(mtlFileName).append('\n')
+            val p = mesh.positions
+            val c = mesh.colors
+            val n = mesh.normals
+            val vertexCount = mesh.vertexCount
+            for (i in 0 until vertexCount) {
+                writer.append(
+                    "v %.4f %.4f %.4f %.3f %.3f %.3f\n".format(
+                        Locale.US,
+                        p[i * 3], p[i * 3 + 1], p[i * 3 + 2],
+                        c[i * 3], c[i * 3 + 1], c[i * 3 + 2]
+                    )
+                )
+            }
+            // One texture coordinate per triangle corner.
+            for (f in 0 until triCount) {
+                for (k in 0..2) {
+                    val u = cornerUvs[f * 6 + k * 2].coerceIn(0f, 1f)
+                    val v = 1f - cornerUvs[f * 6 + k * 2 + 1].coerceIn(0f, 1f)
+                    writer.append("vt %.5f %.5f\n".format(Locale.US, u, v))
+                }
+            }
+            for (i in 0 until vertexCount) {
+                writer.append(
+                    "vn %.4f %.4f %.4f\n".format(Locale.US, n[i * 3], n[i * 3 + 1], n[i * 3 + 2])
+                )
+            }
+            writer.append("usemtl splatter_photo\n")
+            val t = mesh.triangles
+            for (f in 0 until triCount) {
+                val va = t[f * 3] + 1
+                val vb = t[f * 3 + 1] + 1
+                val vc = t[f * 3 + 2] + 1
+                val ta = f * 3 + 1
+                val tb = f * 3 + 2
+                val tc = f * 3 + 3
+                writer.append("f $va/$ta/$va $vb/$tb/$vb $vc/$tc/$vc\n")
+            }
+            writer.flush()
+        }
+    }
 }

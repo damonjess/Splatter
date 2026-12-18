@@ -39,7 +39,9 @@ import androidx.lifecycle.lifecycleScope
 import com.example.splatter.model.ScanMode
 import com.example.splatter.model.ScanQualityState
 import com.example.splatter.model.ScanSession
+import com.example.splatter.model.SpaceScanType
 import com.example.splatter.model.SplatPoint
+import com.example.splatter.processor.CameraPose
 import com.example.splatter.processor.FrameProcessor
 import com.example.splatter.processor.GaussianSplatTrainer
 import com.example.splatter.processor.MeshExporter
@@ -50,16 +52,27 @@ import com.example.splatter.processor.panorama.PanoramaProcessor
 import com.example.splatter.processor.PhotogrammetryProcessor
 import com.example.splatter.processor.SfmProcessor
 import com.example.splatter.processor.PlyExporter
+import com.example.splatter.processor.room.CapturedPlane
 import com.example.splatter.processor.room.RoomPlan
 import com.example.splatter.processor.room.RoomPlanBuilder
 import com.example.splatter.processor.room.RoomPlaneFile
 import com.example.splatter.processor.room.RoomSceneMeshBuilder
 import com.example.splatter.processor.RoomReconstructionProcessor
 import com.example.splatter.processor.mesh.TriangleMesh
+import com.example.splatter.processor.space.SpaceCaptureStats
+import com.example.splatter.processor.space.SpaceCaptureStatsStore
+import com.example.splatter.processor.space.SpaceConfigStore
+import com.example.splatter.processor.space.SpaceConfigs
+import com.example.splatter.processor.space.SpaceDepthSample
+import com.example.splatter.processor.space.SpaceLiveSnapshot
+import com.example.splatter.processor.space.SpaceLiveTracker
+import com.example.splatter.processor.space.SpaceMetadata
+import com.example.splatter.processor.space.SpaceReconstructor
 import com.example.splatter.repository.ScanRepository
 import com.example.splatter.ui.screens.GalleryScreen
 import com.example.splatter.ui.screens.PanoramaScreen
 import com.example.splatter.ui.screens.RoomMapScreen
+import com.example.splatter.ui.space.SpaceLiveOverlayView
 import com.example.splatter.ui.theme.SplatterTheme
 import com.example.splatter.ui.screens.ProcessingScreen
 import com.example.splatter.ui.screens.ScanScreen
@@ -83,7 +96,10 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.sqrt
@@ -135,6 +151,25 @@ class MainActivity : ComponentActivity() {
     private val captureIntervalMs = 100L
     private var lastRoomPlaneSnapshotMs = 0L
 
+    // ---- live Space capture state ----
+    private val spaceSnapshotState = mutableStateOf(
+        SpaceLiveSnapshot.empty(SpaceConfigs.forType(SpaceScanType.SPACE))
+    )
+    private val spaceScanTypeState = mutableStateOf(SpaceScanType.SPACE)
+    private val spaceDurationState = mutableStateOf(0L)
+    @Volatile
+    private var activeSpaceType: SpaceScanType = SpaceScanType.SPACE
+    private var spaceTracker: SpaceLiveTracker? = null
+    private val spaceTrackerBusy = AtomicBoolean(false)
+    private val spaceTrackerGeneration = AtomicInteger(0)
+    private val spaceTrackerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var spaceOverlayView: SpaceLiveOverlayView? = null
+    @Volatile
+    private var lastSpaceTrackMs = 0L
+    private var lastSpaceStatsSaveMs = 0L
+    @Volatile
+    private var lastOverlayCameraMs = 0L
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -163,6 +198,7 @@ class MainActivity : ComponentActivity() {
             var processingIsPanorama by remember { mutableStateOf(false) }
             var processingIsImport by remember { mutableStateOf(false) }
             var processingImportIsVideo by remember { mutableStateOf(false) }
+            var processingIsSpace by remember { mutableStateOf(false) }
 
             // One-line summary produced by the pipeline that just ran (which
             // pose source it used, why it fell back) — stored with the scan so
@@ -367,6 +403,7 @@ class MainActivity : ComponentActivity() {
                 processingIsPanorama = false
                 processingIsImport = false
                 processingIsPhotoMode = false
+                processingIsSpace = false
                 processingNote = null
                 lifecycleScope.launch(Dispatchers.Default) {
                     val points = FrameProcessor.processDataset(
@@ -566,6 +603,78 @@ class MainActivity : ComponentActivity() {
             }
 
             /**
+             * Dedicated Space pipeline: fused ARCore depth mesh from all
+             * keyframes, multi-view photo texture atlas, measured rooms and
+             * doorways, textured GLB/OBJ/MTL and saved metadata. Falls back to
+             * the raw point cloud if geometry cannot be fused at all.
+             */
+            fun processSpaceSession(target: ScanSession) {
+                val datasetDir = File(target.datasetDirPath)
+                processingIsPanorama = false
+                processingIsPhotoMode = false
+                processingIsImport = false
+                processingIsSpace = true
+                processingNote = null
+                lifecycleScope.launch(Dispatchers.Default) {
+                    val scanType = SpaceConfigStore.load(datasetDir)
+                    val stats = SpaceCaptureStatsStore.load(datasetDir)
+                    val result = try {
+                        SpaceReconstructor.process(
+                            datasetDir = datasetDir,
+                            scanType = scanType,
+                            durationMs = stats?.durationMs ?: 0L,
+                            onProgress = { progress -> applyProgress(progress) }
+                        )
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Space reconstruction failed", e)
+                        null
+                    }
+                    if (result == null) {
+                        runOnUiThread { processingIsSpace = false }
+                        fallBackToPointCloud(
+                            target,
+                            "Space reconstruction failed — showing the raw point cloud instead"
+                        )
+                        return@launch
+                    }
+                    val metadata = result.metadata
+                    val meshPly = File(datasetDir, SpaceReconstructor.PLY_FILENAME)
+                    makeThumbnail(datasetDir)?.let { thumb -> target.thumbnailPath = thumb.absolutePath }
+                    target.meshFilePath = meshPly.absolutePath
+                    target.pointCount = result.mesh.vertexCount
+                    target.spaceMetaFilePath = File(datasetDir, SpaceMetadata.FILENAME).absolutePath
+                    val summary = buildString {
+                        append("Space: ")
+                        if (metadata.roomCount > 0) {
+                            append("${metadata.roomCount} ${if (metadata.roomCount == 1) "room" else "rooms"} · ")
+                        }
+                        if (metadata.totalAreaM2 > 0f) {
+                            append("%.1f m² · ".format(Locale.US, metadata.totalAreaM2))
+                        }
+                        append("%,d triangles · ".format(Locale.US, metadata.triangleCount))
+                        append(
+                            if (metadata.hasTextureAtlas) "photo texture atlas"
+                            else "vertex colours only"
+                        )
+                    }
+                    persistNote(target, summary)
+                    runOnUiThread {
+                        activeSession = target
+                        activeMesh = result.mesh
+                        activeSplatPoints = emptyList()
+                        activeRoomPlan = null
+                        activeRoomPhotoTextured = false
+                        processingIsSpace = false
+                        scanPendingName = target
+                        currentScreen = AppScreen.VIEWER
+                        refreshGallery()
+                    }
+                }
+            }
+
+            /**
              * Shared SfM path for AR-captured Photo SfM, Space photo imports
              * and imported video. Imported datasets have no AR poses, so SfM
              * must solve the camera path itself (or fail with a useful note).
@@ -576,6 +685,7 @@ class MainActivity : ComponentActivity() {
                 processingIsPhotoMode = true
                 processingIsImport = imported
                 processingImportIsVideo = isVideo
+                processingIsSpace = false
                 processingNote = null
                 lifecycleScope.launch(Dispatchers.Default) {
                     val mesh = SfmProcessor.process(
@@ -586,7 +696,7 @@ class MainActivity : ComponentActivity() {
                     if (mesh == null) {
                         val reason = if (imported) {
                             if (target.scanMode == ScanMode.PHOTOS) {
-                                "Could not build this space — pick ${ImportPlanner.SPACE_MIN_PHOTOS}+ sharp photos of one room with about 70% overlap."
+                                "Could not build this model — pick ${ImportPlanner.SPACE_MIN_PHOTOS}+ sharp photos of one room with about 70% overlap."
                             } else {
                                 "Could not solve these frames — use 8+ sharp, overlapping photos taken from different angles."
                             }
@@ -647,7 +757,7 @@ class MainActivity : ComponentActivity() {
                 if (uris.size < ImportPlanner.SPACE_MIN_PHOTOS) {
                     Toast.makeText(
                         this@MainActivity,
-                        "Space needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} photos of one room — pick 20–60 sharp photos with about 70% overlap",
+                        "Photos → 3D needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} photos of one room — pick 20–60 sharp photos with about 70% overlap",
                         Toast.LENGTH_LONG
                     ).show()
                     return
@@ -668,7 +778,7 @@ class MainActivity : ComponentActivity() {
                 processingPointCount = 0
 
                 lifecycleScope.launch {
-                    val session = repository.createNewScanSession(ScanMode.PHOTOS, "Space ·")
+                    val session = repository.createNewScanSession(ScanMode.PHOTOS, "Photos → 3D ·")
                     activeSession = session
                     val summary = MediaImporter.importPhotos(
                         context = applicationContext,
@@ -682,7 +792,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                     if (summary.frameCount < ImportPlanner.SPACE_MIN_PHOTOS) {
-                        val reason = "Only ${summary.frameCount} usable photos were found — Space needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} sharp photos of one room"
+                        val reason = "Only ${summary.frameCount} usable photos were found — Photos → 3D needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} sharp photos of one room"
                         repository.setProcessingNote(session, reason)
                         if (summary.frameCount == 0) repository.deleteScanSession(session)
                         currentScreen = AppScreen.GALLERY
@@ -757,6 +867,26 @@ class MainActivity : ComponentActivity() {
                     return
                 }
 
+                if (recordingSession.scanMode == ScanMode.SPACE) {
+                    // Persist live coverage / depth confidence / floor-ceiling
+                    // hints + scan type so processing and the viewer can use
+                    // them without the tracker still running.
+                    val datasetDir = File(recordingSession.datasetDirPath)
+                    val duration = if (scanStartedAtMs > 0L) {
+                        (System.currentTimeMillis() - scanStartedAtMs).coerceAtLeast(0L)
+                    } else spaceDurationState.value
+                    spaceDurationState.value = duration
+                    try {
+                        SpaceCaptureStatsStore.save(
+                            datasetDir,
+                            buildSpaceCaptureStats(spaceSnapshotState.value, duration)
+                        )
+                        SpaceConfigStore.save(datasetDir, activeSpaceType)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not save Space capture stats: ${e.message}")
+                    }
+                }
+
                 if (recordingSession.scanMode == ScanMode.PHOTO_SFM && capturedCount < 6) {
                     Toast.makeText(
                         this@MainActivity,
@@ -773,7 +903,13 @@ class MainActivity : ComponentActivity() {
                 val panoramaMode = recordingSession.scanMode == ScanMode.PANORAMA
                 processingIsPhotoMode = photoMode || photoSfmMode
                 processingIsImport = false
+                processingIsSpace = false
                 processingNote = null
+
+                if (recordingSession.scanMode == ScanMode.SPACE) {
+                    processSpaceSession(recordingSession)
+                    return
+                }
 
                 if (recordingSession.scanMode == ScanMode.ROOM) {
                     processRoomSession(recordingSession)
@@ -941,7 +1077,7 @@ class MainActivity : ComponentActivity() {
                 if (session.scanMode == ScanMode.PHOTOS && rgbCount < ImportPlanner.SPACE_MIN_PHOTOS) {
                     Toast.makeText(
                         this@MainActivity,
-                        "Space needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} overlapping photos — this scan has $rgbCount",
+                        "Photos → 3D needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} overlapping photos — this scan has $rgbCount",
                         Toast.LENGTH_LONG
                     ).show()
                     return
@@ -953,10 +1089,15 @@ class MainActivity : ComponentActivity() {
                 val photoSfmMode = session.scanMode == ScanMode.PHOTO_SFM
                 processingIsPhotoMode = photoMode || photoSfmMode || session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO
                 processingIsImport = session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO
+                processingIsSpace = false
                 processingNote = null
 
                 // Route each stored mode to its own pipeline before the legacy
                 // point-cloud branch below.
+                if (session.scanMode == ScanMode.SPACE) {
+                    processSpaceSession(session)
+                    return
+                }
                 if (session.scanMode == ScanMode.ROOM) {
                     processRoomSession(session)
                     return
@@ -1123,8 +1264,19 @@ class MainActivity : ComponentActivity() {
                         sessions = scanSessions,
                         onStartMode = { mode ->
                             selectedScanMode = mode
+                            if (mode == ScanMode.SPACE) {
+                                prepareSpaceTracker(spaceScanTypeState.value)
+                            } else {
+                                clearSpaceOverlay()
+                            }
                             lifecycleScope.launch {
-                                val newSession = repository.createNewScanSession(scanMode = mode)
+                                val newSession = repository.createNewScanSession(
+                                    scanMode = mode,
+                                    titlePrefix = if (mode == ScanMode.SPACE) "Space" else null
+                                )
+                                if (mode == ScanMode.SPACE) {
+                                    SpaceConfigStore.save(File(newSession.datasetDirPath), spaceScanTypeState.value)
+                                }
                                 currentActiveSession = newSession
                                 activeSession = newSession
                                 activeRoomPlan = null
@@ -1289,10 +1441,18 @@ class MainActivity : ComponentActivity() {
                             panoramaCurrentCellState.intValue = -1
                             panoramaReferenceYawDeg = null
                             lastSavedPanoramaDir = null
+                            if (mode == ScanMode.SPACE) {
+                                prepareSpaceTracker(spaceScanTypeState.value)
+                            } else {
+                                clearSpaceOverlay()
+                            }
                             currentActiveSession?.let { current ->
                                 current.scanMode = mode
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     File(current.datasetDirPath, "mode.txt").writeText(mode.id)
+                                    if (mode == ScanMode.SPACE) {
+                                        SpaceConfigStore.save(File(current.datasetDirPath), spaceScanTypeState.value)
+                                    }
                                 }
                             }
                         },
@@ -1302,6 +1462,24 @@ class MainActivity : ComponentActivity() {
                         scanQuality = scanQualityState.value,
                         panoramaCoverageCells = panoramaCoverageCellsState.value,
                         panoramaCurrentCell = panoramaCurrentCellState.intValue,
+                        spaceSnapshot = spaceSnapshotState.value,
+                        spaceScanType = spaceScanTypeState.value,
+                        spaceSelectedType = spaceScanTypeState.value,
+                        spaceDurationMs = spaceDurationState.value,
+                        onSpaceScanTypeSelected = { type ->
+                            spaceScanTypeState.value = type
+                            if (selectedScanMode == ScanMode.SPACE) {
+                                prepareSpaceTracker(type)
+                                currentActiveSession?.let { current ->
+                                    if (frameCountState.value == 0) {
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            SpaceConfigStore.save(File(current.datasetDirPath), type)
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        spaceOverlayProvider = { getOrCreateSpaceOverlayView() },
                         onTakeSinglePhoto = {
                             lifecycleScope.launch {
                                 if (currentActiveSession == null) {
@@ -1322,9 +1500,17 @@ class MainActivity : ComponentActivity() {
                         onToggleRecording = {
                             val willRecord = !isRecordingState.value
                             if (willRecord) {
+                                val spaceType = spaceScanTypeState.value
                                 if (currentActiveSession == null) {
+                                    if (selectedScanMode == ScanMode.SPACE) prepareSpaceTracker(spaceType)
                                     lifecycleScope.launch {
-                                        val newSession = repository.createNewScanSession(scanMode = selectedScanMode)
+                                        val newSession = repository.createNewScanSession(
+                                            scanMode = selectedScanMode,
+                                            titlePrefix = if (selectedScanMode == ScanMode.SPACE) "Space" else null
+                                        )
+                                        if (selectedScanMode == ScanMode.SPACE) {
+                                            SpaceConfigStore.save(File(newSession.datasetDirPath), spaceType)
+                                        }
                                         currentActiveSession = newSession
                                         activeSession = newSession
                                         frameCountState.value = 0
@@ -1343,6 +1529,12 @@ class MainActivity : ComponentActivity() {
                                         recordPanoramaContext(newSession)
                                     }
                                 } else {
+                                    if (currentActiveSession?.scanMode == ScanMode.SPACE && frameCountState.value == 0) {
+                                        prepareSpaceTracker(spaceType)
+                                        currentActiveSession?.let {
+                                            SpaceConfigStore.save(File(it.datasetDirPath), spaceType)
+                                        }
+                                    }
                                     scanStartedAtMs = System.currentTimeMillis()
                                     if (currentActiveSession?.scanMode == ScanMode.PANORAMA) {
                                         panoramaCoverageCellsState.value = emptySet()
@@ -1393,12 +1585,14 @@ class MainActivity : ComponentActivity() {
                         trainingLoss = trainingLoss,
                         titleText = when {
                             processingIsPanorama -> "Stitching 360° Photo"
-                            processingIsImport -> if (processingImportIsVideo) "Building 3D from Video" else "Building 3D Space"
+                            processingIsSpace -> "Building 3D Space"
+                            processingIsImport -> if (processingImportIsVideo) "Building 3D from Video" else "Building Photos → 3D"
                             processingIsPhotoMode -> "Building Photo Mesh"
                             else -> "Processing 3D Model"
                         },
                         pointCountLabel = when {
                             processingIsPanorama -> "Sphere"
+                            processingIsSpace -> "Vertices"
                             processingIsPhotoMode -> "Vertices"
                             else -> "Gaussians"
                         }
@@ -1666,9 +1860,193 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        spaceTrackerExecutor.shutdownNow()
+        spaceOverlayView?.release()
+        spaceOverlayView = null
         super.onDestroy()
         session?.close()
         session = null
+    }
+
+    private fun getOrCreateSpaceOverlayView(): SpaceLiveOverlayView {
+        if (spaceOverlayView == null) {
+            spaceOverlayView = SpaceLiveOverlayView(this).also {
+                it.updateSnapshot(spaceSnapshotState.value)
+            }
+        }
+        return spaceOverlayView!!
+    }
+
+    /** Starts a fresh live tracker for [type] and clears the previous scan. */
+    private fun prepareSpaceTracker(type: SpaceScanType) {
+        spaceTrackerGeneration.incrementAndGet()
+        activeSpaceType = type
+        val config = SpaceConfigs.forType(type)
+        spaceTracker = SpaceLiveTracker(config = config)
+        val empty = SpaceLiveSnapshot.empty(config)
+        spaceSnapshotState.value = empty
+        spaceDurationState.value = 0L
+        lastSpaceTrackMs = 0L
+        lastSpaceStatsSaveMs = 0L
+        spaceTrackerBusy.set(false)
+        spaceOverlayView?.updateSnapshot(empty)
+        spaceOverlayView?.clearCamera()
+    }
+
+    private fun clearSpaceOverlay() {
+        spaceOverlayView?.updateSnapshot(null)
+        spaceOverlayView?.clearCamera()
+    }
+
+    private fun buildSpaceCaptureStats(snapshot: SpaceLiveSnapshot?, durationMs: Long): SpaceCaptureStats {
+        val s = snapshot ?: return SpaceCaptureStats(durationMs = durationMs)
+        return SpaceCaptureStats(
+            coveragePercent = s.coveragePercent.coerceIn(0, 100),
+            depthConfidencePercent = s.depthConfidencePercent.coerceIn(0, 100),
+            floorY = if (s.floorKnown) s.floorY else null,
+            ceilingY = if (s.ceilingKnown) s.ceilingY else null,
+            floorAreaM2 = s.floorAreaM2,
+            roomName = s.currentRoomName,
+            durationMs = durationMs
+        )
+    }
+
+    /**
+     * Copies the current raw depth grid (row padding stripped) and depth
+     * confidence, scales intrinsics to depth resolution, and captures ARCore
+     * plane floor/ceiling hints. Runs on the GL thread; the tracker does all
+     * unprojection and map work on its own background thread.
+     */
+    private fun buildSpaceDepthSample(
+        frame: Frame,
+        nowMs: Long,
+        trackedPlanes: List<Plane>
+    ): SpaceDepthSample? {
+        var depthImage: Image? = null
+        var confidenceImage: Image? = null
+        return try {
+            depthImage = frame.acquireRawDepthImage16Bits()
+            val dw = depthImage.width
+            val dh = depthImage.height
+            val plane = depthImage.planes[0]
+            val buffer = plane.buffer.order(ByteOrder.LITTLE_ENDIAN)
+            val limit = buffer.limit()
+            val base = buffer.position()
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val depth = ShortArray(dw * dh)
+            for (row in 0 until dh) {
+                val rowStart = row * rowStride
+                val outRow = row * dw
+                for (col in 0 until dw) {
+                    val idx = rowStart + col * pixelStride
+                    depth[outRow + col] = if (idx + 1 < limit) buffer.getShort(base + idx) else 0
+                }
+            }
+
+            val intrinsics = frame.camera.imageIntrinsics
+            val focal = intrinsics.focalLength
+            val principal = intrinsics.principalPoint
+            val imageDims = intrinsics.imageDimensions
+            val fx = focal[0] * dw / imageDims[0].coerceAtLeast(1)
+            val fy = focal[1] * dh / imageDims[1].coerceAtLeast(1)
+            val cx = principal[0] * dw / imageDims[0].coerceAtLeast(1)
+            val cy = principal[1] * dh / imageDims[1].coerceAtLeast(1)
+
+            // Mean confidence 0..100 over the depth grid (sampled every 2 px).
+            var confidencePercent = -1
+            try {
+                confidenceImage = frame.acquireRawDepthConfidenceImage()
+                val conf = confidenceImage
+                val confPlane = conf.planes[0]
+                val confBuf = confPlane.buffer
+                val confLimit = confBuf.limit()
+                val confBase = confBuf.position()
+                val cRowStride = confPlane.rowStride
+                val cPixelStride = confPlane.pixelStride
+                val cw = conf.width
+                val ch = conf.height
+                var sum = 0L
+                var n = 0
+                var row = 0
+                while (row < ch) {
+                    var col = 0
+                    while (col < cw) {
+                        val idx = row * cRowStride + col * cPixelStride
+                        if (idx < confLimit) {
+                            sum += (confBuf.get(confBase + idx).toInt() and 0xFF)
+                            n++
+                        }
+                        col += 2
+                    }
+                    row += 2
+                }
+                if (n > 0) confidencePercent = (sum * 100L / (n * 255L)).toInt().coerceIn(0, 100)
+            } catch (_: Exception) {
+                confidencePercent = -1
+            } finally {
+                try {
+                    confidenceImage?.close()
+                } catch (_: Exception) {
+                }
+                confidenceImage = null
+            }
+
+            val rawPose = FloatArray(16)
+            frame.camera.pose.toMatrix(rawPose, 0)
+            val pipelinePose = CameraPose.toPipelineSpace(rawPose)
+
+            var floorHint: Float? = null
+            var ceilingHint: Float? = null
+            var bestFloorArea = 0f
+            var bestCeilArea = 0f
+            for (p in trackedPlanes) {
+                val area = try {
+                    p.extentX * p.extentZ
+                } catch (_: Exception) {
+                    0f
+                }
+                when (p.type) {
+                    Plane.Type.HORIZONTAL_UPWARD_FACING -> if (area > bestFloorArea) {
+                        bestFloorArea = area
+                        floorHint = p.centerPose.ty()
+                    }
+                    Plane.Type.HORIZONTAL_DOWNWARD_FACING -> if (area > bestCeilArea) {
+                        bestCeilArea = area
+                        ceilingHint = p.centerPose.ty()
+                    }
+                    else -> Unit
+                }
+            }
+
+            SpaceDepthSample(
+                timestampMs = nowMs,
+                depthMm = depth,
+                width = dw,
+                height = dh,
+                posePipeline = pipelinePose,
+                fx = fx,
+                fy = fy,
+                cx = cx,
+                cy = cy,
+                cameraX = rawPose[12],
+                cameraY = rawPose[13],
+                cameraZ = rawPose[14],
+                floorYHint = floorHint,
+                ceilingYHint = ceilingHint,
+                depthConfidencePercent = confidencePercent,
+                validDepthPercent = -1,
+                sampleStep = 3
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not build Space depth sample: ${e.message}")
+            null
+        } finally {
+            try {
+                depthImage?.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private inner class ARCameraRenderer : GLSurfaceView.Renderer {
@@ -1869,6 +2247,8 @@ class MainActivity : ComponentActivity() {
                             if (isRecordingState.value) {
                                 val modeName = activeMode.displayName
                                 when {
+                                    activeMode == ScanMode.SPACE ->
+                                        "Scanning ${spaceSnapshotState.value.currentRoomName} — ${spaceSnapshotState.value.coveragePercent}% covered"
                                     activeMode == ScanMode.ROOM ->
                                         "Capturing Room Map — floor $floorPlanes · walls $wallPlanes"
                                     planeCount > 0 -> "Capturing $modeName ($planeCount planes tracked)"
@@ -1890,20 +2270,93 @@ class MainActivity : ComponentActivity() {
                         wallPlaneCount = wallPlanes,
                         ceilingPlaneCount = ceilingPlanes
                     )
+                    if (activeMode == ScanMode.SPACE && isRecordingState.value) {
+                        spaceDurationState.value = (System.currentTimeMillis() - scanStartedAtMs)
+                            .coerceAtLeast(0L)
+                    }
                 }
 
                 val now = System.currentTimeMillis()
+
+                // Feed the live Space overlay the ARCore camera matrices used
+                // for rendering virtual objects over the preview.
+                if (activeMode == ScanMode.SPACE && now - lastOverlayCameraMs >= 66L) {
+                    lastOverlayCameraMs = now
+                    val overlay = spaceOverlayView
+                    if (overlay != null) {
+                        try {
+                            val viewM = FloatArray(16)
+                            val projM = FloatArray(16)
+                            frame.camera.getViewMatrix(viewM, 0)
+                            frame.camera.getProjectionMatrix(projM, 0, 0.1f, 100f)
+                            overlay.updateCameraMatrices(viewM, projM)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+
+                // Throttled live depth samples for Space: copy on the GL
+                // thread, unproject/build the live maps on a worker thread.
+                val spaceConfig = if (activeMode == ScanMode.SPACE) {
+                    SpaceConfigs.forType(activeSpaceType)
+                } else null
+                if (spaceConfig != null && isRecordingState.value &&
+                    trackingState == TrackingState.TRACKING &&
+                    now - lastSpaceTrackMs >= spaceConfig.liveTrackIntervalMs
+                ) {
+                    lastSpaceTrackMs = now
+                    val tracker = spaceTracker
+                    val generation = spaceTrackerGeneration.get()
+                    if (tracker != null && spaceTrackerBusy.compareAndSet(false, true)) {
+                        val sample = buildSpaceDepthSample(frame, now, trackedPlanes)
+                        val datasetDirPath = currentActiveSession?.datasetDirPath
+                        if (sample != null) {
+                            try {
+                                spaceTrackerExecutor.execute {
+                                    try {
+                                        val snap = tracker.addSample(sample)
+                                        runOnUiThread {
+                                            if (generation == spaceTrackerGeneration.get()) {
+                                                spaceSnapshotState.value = snap
+                                                spaceOverlayView?.updateSnapshot(snap)
+                                                if (datasetDirPath != null &&
+                                                    snap.timestampMs - lastSpaceStatsSaveMs >= 2000L
+                                                ) {
+                                                    lastSpaceStatsSaveMs = snap.timestampMs
+                                                    SpaceCaptureStatsStore.save(
+                                                        File(datasetDirPath),
+                                                        buildSpaceCaptureStats(snap, spaceDurationState.value)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } catch (t: Throwable) {
+                                        Log.w(TAG, "Space live tracker error: ${t.message}")
+                                    } finally {
+                                        spaceTrackerBusy.set(false)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                spaceTrackerBusy.set(false)
+                            }
+                        } else {
+                            spaceTrackerBusy.set(false)
+                        }
+                    }
+                }
+
                 val isManual = pendingManualCapture.compareAndSet(true, false)
                 val elapsedSinceSave = now - lastSavedTimestampMs
                 val isPanorama = activeMode == ScanMode.PANORAMA
                 val angleSinceLastPano = lastSavedPanoramaDir?.let { prev ->
                     PanoramaCoverage.angleBetweenDegrees(prev[0], prev[1], prev[2], forwardX, forwardY, forwardZ)
                 } ?: 360f
+                val saveIntervalForMode = spaceConfig?.captureIntervalMs ?: captureIntervalMs
                 val isAutoRec = isRecordingState.value && PanoramaCoverage.shouldAutoCapture(
                     isPanorama = isPanorama,
                     elapsedMs = elapsedSinceSave,
                     angleSinceLastFrameDeg = angleSinceLastPano,
-                    captureIntervalMs = captureIntervalMs
+                    captureIntervalMs = saveIntervalForMode
                 )
 
                 if ((isManual || isAutoRec) && trackingState == TrackingState.TRACKING) {

@@ -72,6 +72,7 @@ class ScanRepository(private val context: Context) {
                 ensureThumbnail(dir, rotateLandscape = !imported)
             }
             val roomPlanFile = File(dir, com.example.splatter.processor.room.RoomPlan.PLAN_FILENAME)
+            val spaceMetaFile = File(dir, com.example.splatter.processor.space.SpaceMetadata.FILENAME)
 
             sessions.add(
                 ScanSession(
@@ -90,7 +91,8 @@ class ScanRepository(private val context: Context) {
                     processingNote = File(dir, NOTE_FILE).takeIf { it.exists() }
                         ?.readText()?.trim()?.takeIf { it.isNotEmpty() },
                     panoramaFilePath = panoramaFile.takeIf { it.exists() }?.absolutePath,
-                    roomPlanFilePath = roomPlanFile.takeIf { it.exists() }?.absolutePath
+                    roomPlanFilePath = roomPlanFile.takeIf { it.exists() }?.absolutePath,
+                    spaceMetaFilePath = spaceMetaFile.takeIf { it.exists() }?.absolutePath
                 )
             )
         }

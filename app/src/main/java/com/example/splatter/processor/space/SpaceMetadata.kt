@@ -124,6 +124,69 @@ data class SpaceMetadata(
     }
 }
 
+/**
+ * Live statistics saved during a Space capture. The reconstruction pipeline
+ * uses coverage, depth confidence and floor/ceiling hints for layout
+ * confidence; the viewer shows the saved values without re-scanning.
+ */
+data class SpaceCaptureStats(
+    val coveragePercent: Int = 0,
+    val depthConfidencePercent: Int = 0,
+    val floorY: Float? = null,
+    val ceilingY: Float? = null,
+    val floorAreaM2: Float = 0f,
+    val roomName: String = "",
+    val durationMs: Long = 0L
+)
+
+object SpaceCaptureStatsStore {
+    const val FILENAME = "space_capture.txt"
+
+    fun save(datasetDir: File, stats: SpaceCaptureStats) {
+        try {
+            val text = buildString {
+                appendLine("space_capture_v1")
+                appendLine("coverage=${stats.coveragePercent.coerceIn(0, 100)}")
+                appendLine("depthConfidence=${stats.depthConfidencePercent.coerceIn(0, 100)}")
+                if (stats.floorY != null && stats.floorY.isFinite()) {
+                    appendLine("floorY=${String.format(Locale.US, "%.4f", stats.floorY)}")
+                }
+                if (stats.ceilingY != null && stats.ceilingY.isFinite()) {
+                    appendLine("ceilingY=${String.format(Locale.US, "%.4f", stats.ceilingY)}")
+                }
+                appendLine("floorArea=${String.format(Locale.US, "%.3f", stats.floorAreaM2)}")
+                appendLine("durationMs=${stats.durationMs}")
+                appendLine("roomName=${stats.roomName.replace('\n', ' ').replace('\r', ' ').trim()}")
+            }
+            File(datasetDir, FILENAME).writeText(text)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun load(datasetDir: File): SpaceCaptureStats? {
+        val file = File(datasetDir, FILENAME)
+        if (!file.isFile) return null
+        return try {
+            val map = HashMap<String, String>()
+            for (line in file.readLines()) {
+                val eq = line.indexOf('=')
+                if (eq > 0) map[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+            }
+            SpaceCaptureStats(
+                coveragePercent = map["coverage"]?.toIntOrNull() ?: 0,
+                depthConfidencePercent = map["depthConfidence"]?.toIntOrNull() ?: 0,
+                floorY = map["floorY"]?.toFloatOrNull(),
+                ceilingY = map["ceilingY"]?.toFloatOrNull(),
+                floorAreaM2 = map["floorArea"]?.toFloatOrNull() ?: 0f,
+                roomName = map["roomName"] ?: "",
+                durationMs = map["durationMs"]?.toLongOrNull() ?: 0L
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
 /** Saves / loads the chosen Space scan type with the capture. */
 object SpaceConfigStore {
     fun save(datasetDir: File, type: SpaceScanType) {

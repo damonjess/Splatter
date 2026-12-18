@@ -36,6 +36,22 @@ enum class ScanMode(
         scanDurationText = "Walk slowly around the whole room",
         description = "Walk slowly and point at every surface and object. Splatter builds a photo-textured 3D dollhouse, a LiDAR-style point-cloud view, and a measured floor plan with area and ceiling height."
     ),
+    /**
+     * Dedicated live Space Mode (Polycam-style): ARCore Depth fusion of whole
+     * rooms, multiple rooms and outdoor areas into one textured 3D space.
+     */
+    SPACE(
+        id = "SPACE",
+        displayName = "Space",
+        minDepthMeters = 0.3f,
+        maxDepthMeters = 7.0f,
+        voxelSizeMeters = 0.014f,
+        maxPointLimit = 2_200_000,
+        enablePlaneDetection = true,
+        detailLevelText = "Live textured 3D space • floors, walls, ceilings, rooms",
+        scanDurationText = "Walk slowly and sweep walls, floor and ceiling",
+        description = "Live Space scan: ARCore Depth builds one coherent, photo-textured 3D environment you can walk through. Choose Space, Room, Multi-Room or Outdoor. Includes measured rooms, doorways and exports."
+    ),
     PHOTO(
         id = "PHOTO",
         displayName = "Photo Mesh",
@@ -70,7 +86,7 @@ enum class ScanMode(
      */
     PHOTOS(
         id = "PHOTOS",
-        displayName = "Space",
+        displayName = "Photos → 3D",
         minDepthMeters = 0.3f,
         maxDepthMeters = 10.0f,
         voxelSizeMeters = 0.012f,
@@ -78,7 +94,7 @@ enum class ScanMode(
         enablePlaneDetection = false,
         detailLevelText = "Photo-textured 3D space from 20–60 overlapping photos",
         scanDurationText = "Gallery import",
-        description = "Space mode: pick 20–60 sharp photos around one room. Splatter solves the camera path, builds a photo-textured 3D space mesh and estimates scale, all on device."
+        description = "Photos → 3D: pick 20–60 sharp photos of one room. Splatter solves the camera path, builds a photo-textured 3D mesh and estimates scale, all on device."
     ),
 
     /** A video picked from the gallery, sampled into frames and reconstructed with SfM. */
@@ -120,7 +136,7 @@ enum class ScanMode(
 
     companion object {
         /** Order shown in the live scan-mode picker. */
-        val liveModes: List<ScanMode> = listOf(OBJECT, ROOM, PHOTO, PHOTO_SFM, PANORAMA)
+        val liveModes: List<ScanMode> = listOf(SPACE, OBJECT, ROOM, PHOTO, PHOTO_SFM, PANORAMA)
 
         fun fromId(id: String?): ScanMode {
             return entries.find { it.id.equals(id, ignoreCase = true) } ?: OBJECT

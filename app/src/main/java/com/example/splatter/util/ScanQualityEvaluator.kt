@@ -20,7 +20,8 @@ object ScanQualityEvaluator {
         previouslyScannedAreaDetected: Boolean
     ): ScanQualityState {
         val warnings = mutableListOf<String>()
-        val requiresDepth = scanMode == ScanMode.OBJECT || scanMode == ScanMode.ROOM || scanMode == ScanMode.PHOTO
+        val requiresDepth = scanMode == ScanMode.OBJECT || scanMode == ScanMode.ROOM ||
+            scanMode == ScanMode.PHOTO || scanMode == ScanMode.SPACE
         val isTooClose = requiresDepth && distanceMeters > 0f && distanceMeters < scanMode.minDepthMeters * 1.10f
         val isTooFar = requiresDepth && distanceMeters > 0f && distanceMeters > scanMode.maxDepthMeters * 0.82f
 
@@ -99,6 +100,7 @@ object ScanQualityEvaluator {
         val basePoints = when (scanMode) {
             ScanMode.OBJECT -> 180_000
             ScanMode.ROOM -> 550_000
+            ScanMode.SPACE -> 850_000
             ScanMode.PHOTO -> 400_000
             ScanMode.PHOTO_SFM -> 300_000
             ScanMode.PHOTOS, ScanMode.VIDEO -> 300_000

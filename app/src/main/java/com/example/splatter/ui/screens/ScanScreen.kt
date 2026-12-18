@@ -36,7 +36,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.splatter.model.ScanMode
 import com.example.splatter.model.ScanQualityState
+import com.example.splatter.model.SpaceScanType
 import com.example.splatter.processor.panorama.PanoramaCoverage
+import com.example.splatter.processor.space.SpaceConfigs
+import com.example.splatter.processor.space.SpaceLiveSnapshot
+import com.example.splatter.processor.space.SpaceMetadata
 import com.example.splatter.ui.theme.Amber
 import com.example.splatter.ui.theme.Coral
 import com.example.splatter.ui.theme.Fog
@@ -56,6 +60,12 @@ fun ScanScreen(
     scanQuality: ScanQualityState,
     panoramaCoverageCells: Set<Int> = emptySet(),
     panoramaCurrentCell: Int = -1,
+    spaceSnapshot: SpaceLiveSnapshot? = null,
+    spaceScanType: SpaceScanType = SpaceScanType.SPACE,
+    spaceSelectedType: SpaceScanType = SpaceScanType.SPACE,
+    spaceDurationMs: Long = 0L,
+    onSpaceScanTypeSelected: (SpaceScanType) -> Unit = {},
+    spaceOverlayProvider: (() -> android.view.View?)? = null,
     onToggleRecording: () -> Unit,
     onTakeSinglePhoto: () -> Unit,
     onFinishScan: () -> Unit,
@@ -68,6 +78,14 @@ fun ScanScreen(
             factory = { glSurfaceViewProvider() },
             modifier = Modifier.fillMaxSize()
         )
+        // Live Space reconstruction overlay: projected surface points +
+        // top-down coverage/frontier map.
+        if (selectedMode == ScanMode.SPACE && spaceOverlayProvider != null) {
+            AndroidView(
+                factory = { ctx -> spaceOverlayProvider.invoke() ?: android.view.View(ctx) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         Column(
             modifier = Modifier
@@ -115,6 +133,8 @@ fun ScanScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = when {
+                                isRecording && selectedMode == ScanMode.SPACE ->
+                                    "REC · $frameCount · ${SpaceMetadata.formatDuration(spaceDurationMs)}"
                                 isRecording -> "REC · $frameCount frames"
                                 frameCount > 0 -> "$frameCount CAPTURED"
                                 else -> statusText
@@ -143,6 +163,13 @@ fun ScanScreen(
                 ) {
                     if (!isRecording && frameCount == 0) {
                         ModePicker(selectedMode = selectedMode, onModeSelected = onModeSelected)
+                        if (selectedMode == ScanMode.SPACE) {
+                            Spacer(Modifier.height(9.dp))
+                            SpaceTypePicker(
+                                selectedType = spaceSelectedType,
+                                onTypeSelected = onSpaceScanTypeSelected
+                            )
+                        }
                         Spacer(Modifier.height(10.dp))
                         Box(
                             modifier = Modifier
@@ -152,10 +179,12 @@ fun ScanScreen(
                                 .padding(horizontal = 12.dp, vertical = 9.dp)
                         ) {
                             Text(
-                                text = selectedMode.description,
+                                text = if (selectedMode == ScanMode.SPACE) {
+                                    "${spaceSelectedType.displayName}: ${spaceSelectedType.detail}"
+                                } else selectedMode.description,
                                 color = Color.White.copy(alpha = 0.86f),
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp,
+                                fontSize = 10.sp,
+                                lineHeight = 14.sp,
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -169,7 +198,11 @@ fun ScanScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${modeEmoji(selectedMode)} ${selectedMode.displayName.uppercase()} · $frameCount",
+                                text = if (selectedMode == ScanMode.SPACE) {
+                                    "${modeEmoji(selectedMode)} SPACE · ${spaceScanType.shortName.uppercase()} · $frameCount"
+                                } else {
+                                    "${modeEmoji(selectedMode)} ${selectedMode.displayName.uppercase()} · $frameCount"
+                                },
                                 color = Mint,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -179,14 +212,24 @@ fun ScanScreen(
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Contextual guidance
-                    Text(
-                        text = guidanceText(selectedMode, isRecording, frameCount, panoramaCoverageCells),
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        lineHeight = 16.sp
-                    )
+                    if (selectedMode == ScanMode.SPACE && (isRecording || frameCount > 0)) {
+                        SpaceLiveHud(
+                            snapshot = spaceSnapshot,
+                            scanType = spaceScanType,
+                            quality = scanQuality,
+                            isRecording = isRecording,
+                            durationMs = spaceDurationMs
+                        )
+                    } else {
+                        // Contextual guidance
+                        Text(
+                            text = guidanceText(selectedMode, isRecording, frameCount, panoramaCoverageCells),
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 16.sp
+                        )
+                    }
 
                     // Mode-specific live panels
                     if (selectedMode == ScanMode.PANORAMA && (isRecording || frameCount > 0)) {
@@ -215,7 +258,7 @@ fun ScanScreen(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (!isRecording) {
+                        if (!isRecording && selectedMode != ScanMode.SPACE) {
                             Button(
                                 onClick = onTakeSinglePhoto,
                                 colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = OnMint),
@@ -275,6 +318,10 @@ private fun guidanceText(
     frameCount: Int,
     covered: Set<Int>
 ): String = when {
+    mode == ScanMode.SPACE && isRecording ->
+        "Walk slowly. Sweep walls at eye level, tilt down for the floor and up for the ceiling. Watch the map to fill gaps."
+    mode == ScanMode.SPACE ->
+        "Pick a scan type, tap REC, then walk slowly through the space. Splatter builds a textured 3D environment as you move."
     mode == ScanMode.PANORAMA && isRecording -> PanoramaCoverage.guidance(covered)
     mode == ScanMode.PANORAMA ->
         "Stand in one spot. Tap REC and turn slowly through a full circle. Hold the phone level for the ring, then tilt up and down for the poles."
@@ -373,6 +420,8 @@ private fun LiveQualityStrip(selectedMode: ScanMode, quality: ScanQualityState, 
             Text(
                 text = when (selectedMode) {
                     ScanMode.PANORAMA -> "Auto-saves every 4° turn"
+                    ScanMode.SPACE ->
+                        "ARCore Depth ${quality.depthCoveragePercent}% · ${"%.1f".format(quality.distanceMeters)} m"
                     ScanMode.OBJECT, ScanMode.ROOM, ScanMode.PHOTO ->
                         "Depth ${quality.depthCoveragePercent}% · ${"%.1f".format(quality.distanceMeters)} m"
                     else -> "Depth-free · 60%+ overlap"
@@ -526,6 +575,7 @@ private fun PanoramaCoverageMap(coveredCells: Set<Int>, currentCell: Int) {
 }
 
 private fun modeEmoji(mode: ScanMode): String = when (mode) {
+    ScanMode.SPACE -> "🧊"
     ScanMode.OBJECT -> "📦"
     ScanMode.ROOM -> "🏠"
     ScanMode.PHOTO -> "📷"
@@ -536,21 +586,247 @@ private fun modeEmoji(mode: ScanMode): String = when (mode) {
 }
 
 private fun shortName(mode: ScanMode): String = when (mode) {
+    ScanMode.SPACE -> "Space"
     ScanMode.OBJECT -> "Object"
     ScanMode.ROOM -> "Room Map"
     ScanMode.PHOTO -> "Photo Mesh"
     ScanMode.PHOTO_SFM -> "Photo SfM"
-    ScanMode.PHOTOS -> "Space"
+    ScanMode.PHOTOS -> "Photos → 3D"
     ScanMode.VIDEO -> "Video → 3D"
     ScanMode.PANORAMA -> "360 Photo"
 }
 
 private fun modeHint(mode: ScanMode): String = when (mode) {
+    ScanMode.SPACE -> "live 3D environment"
     ScanMode.OBJECT -> "0.3–2.5 m · splats"
     ScanMode.ROOM -> "photo room + dots"
     ScanMode.PHOTO -> "textured mesh"
     ScanMode.PHOTO_SFM -> "depth-free mesh"
-    ScanMode.PHOTOS -> "room from photos"
+    ScanMode.PHOTOS -> "photos → 3D mesh"
     ScanMode.VIDEO -> "from a clip"
     ScanMode.PANORAMA -> "one spot · 360°"
+}
+
+@Composable
+private fun SpaceTypePicker(selectedType: SpaceScanType, onTypeSelected: (SpaceScanType) -> Unit) {
+    Text(
+        text = "SPACE SCAN TYPE",
+        color = Color.White.copy(alpha = 0.55f),
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 1.1.sp,
+        modifier = Modifier.fillMaxWidth()
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        for (type in SpaceScanType.entries) {
+            val selected = type == selectedType
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (selected) Periwinkle else InkContainer)
+                    .border(
+                        1.dp,
+                        if (selected) Periwinkle else Color.White.copy(alpha = 0.10f),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .clickable { onTypeSelected(type) }
+                    .padding(horizontal = 11.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${spaceTypeEmoji(type)} ${type.shortName}",
+                    color = if (selected) Color(0xFF10121A) else Snow,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+private fun spaceTypeEmoji(type: SpaceScanType): String = when (type) {
+    SpaceScanType.SPACE -> "🧊"
+    SpaceScanType.ROOM -> "🛋"
+    SpaceScanType.MULTI_ROOM -> "🚪"
+    SpaceScanType.OUTDOOR -> "🌳"
+}
+
+@Composable
+private fun SpaceLiveHud(
+    snapshot: SpaceLiveSnapshot?,
+    scanType: SpaceScanType,
+    quality: ScanQualityState,
+    isRecording: Boolean,
+    durationMs: Long
+) {
+    val snap = snapshot ?: return
+    val coverage = snap.coveragePercent.coerceIn(0, 100)
+    val tips = spaceGuidanceTips(snap, quality, scanType, isRecording)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(12.dp))
+            .border(1.dp, Mint.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "COVERAGE $coverage%",
+                color = Mint,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "${SpaceMetadata.formatDuration(durationMs)} · ${snap.currentRoomName}" +
+                    if (snap.roomCount > 1) " (${snap.roomCount} rooms)" else "",
+                color = Snow,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.height(5.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(Color.White.copy(alpha = 0.12f))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(coverage / 100f)
+                    .height(6.dp)
+                    .background(if (coverage >= 70) Mint else Periwinkle)
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            HudStat("FLOOR", if (snap.hasFloor) "${snap.floorCoveredPercent}%" else "—")
+            HudStat("WALLS", if (snap.hasWalls) "${snap.wallCoveredPercent}%" else "—")
+            if (scanType != SpaceScanType.OUTDOOR) {
+                HudStat("CEILING", if (snap.hasCeiling) "${snap.ceilingCoveredPercent}%" else "—")
+            }
+            HudStat("DEPTH", if (snap.samples > 0) "${quality.depthCoveragePercent}%" else "—")
+            HudStat("AREA", if (snap.floorAreaM2 > 0.05f) "%.1f m²".format(snap.floorAreaM2) else "—")
+        }
+        if (snap.ceilingKnown && scanType != SpaceScanType.OUTDOOR) {
+            Spacer(Modifier.height(5.dp))
+            Text(
+                text = "Height %.2f m · depth confidence %d%% · gaps %d".format(
+                    snap.ceilingHeightM, snap.depthConfidencePercent, snap.unscannedGapCells
+                ),
+                color = Fog,
+                fontSize = 9.sp
+            )
+        } else if (snap.samples > 0) {
+            Spacer(Modifier.height(5.dp))
+            Text(
+                text = "Depth confidence ${snap.depthConfidencePercent}% · gaps ${snap.unscannedGapCells} · frontier ${snap.frontierCells}",
+                color = Fog,
+                fontSize = 9.sp
+            )
+        }
+        if (tips.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            for (tip in tips.take(2)) {
+                Text(
+                    text = "• $tip",
+                    color = if (snap.readyToFinish && tip.contains("STOP")) Mint else Amber,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    lineHeight = 13.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HudStat(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label, color = Color.White.copy(alpha = 0.55f), fontSize = 8.sp, fontWeight = FontWeight.Bold)
+        Text(value, color = Snow, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+private fun spaceGuidanceTips(
+    snap: SpaceLiveSnapshot?,
+    quality: ScanQualityState,
+    scanType: SpaceScanType,
+    isRecording: Boolean
+): List<String> {
+    val tips = ArrayList<String>()
+    if (!isRecording) {
+        tips += if (scanType == SpaceScanType.MULTI_ROOM) {
+            "Tap REC, then sweep each room and walk through open doorways."
+        } else {
+            "Tap REC, then walk slowly and sweep the whole space."
+        }
+        return tips
+    }
+    when (quality.tracking) {
+        "Lost", "Searching" -> tips += "Tracking lost — hold still and point at a textured surface."
+        "Limited" -> tips += "Tracking is limited — move slower and keep the view steady."
+    }
+    if (quality.warnings.any { it.contains("Low light", ignoreCase = true) }) {
+        tips += "Low light — add light or slow down for better surfaces."
+    }
+    if (quality.motion == "Too fast" || quality.motion == "Fast") {
+        tips += "Moving too fast — slow down and hold each view briefly."
+    }
+    if (snap == null || snap.samples < 3) {
+        tips += "Move slowly side to side so the 3D scan starts."
+        return tips
+    }
+    if (quality.tracking != "Good" || tips.isNotEmpty()) {
+        // Keep safety tips first; surface hints follow when there is room.
+    }
+    if (!snap.hasFloor) tips += "Tilt down and sweep the floor."
+    if (!snap.hasWalls) tips += "Sweep the walls at eye level."
+    if (scanType != SpaceScanType.OUTDOOR && snap.hasFloor && !snap.hasCeiling) {
+        if (scanType != SpaceScanType.SPACE || snap.coveragePercent >= 25) {
+            tips += "Tilt up to capture the ceiling."
+        }
+    }
+    val footprintCells = if (snap.gridCellM > 0f) {
+        (snap.floorAreaM2 / (snap.gridCellM * snap.gridCellM)).toInt()
+    } else 0
+    if (footprintCells > 0 && snap.unscannedGapCells * 100 / footprintCells >= 8) {
+        tips += "Fill the red gaps on the live map — point at those spots."
+    }
+    if (scanType == SpaceScanType.MULTI_ROOM && snap.roomCount >= 1 && snap.coveragePercent >= 45) {
+        tips += if (snap.roomCount > 1) {
+            "${snap.roomCount} rooms found — walk through open doors to scan the next room."
+        } else {
+            "Look for open doorways and walk into connected rooms."
+        }
+    }
+    if (snap.coveragePercent < 55 && tips.size < 2) {
+        tips += "Keep sweeping slowly — coverage ${snap.coveragePercent}%."
+    }
+    if (snap.readyToFinish) {
+        tips += if (scanType == SpaceScanType.MULTI_ROOM) {
+            "Surfaces look covered — add rooms through doors, or tap STOP to build."
+        } else {
+            "Main surfaces look covered — tap STOP to build the 3D space."
+        }
+    }
+    if (tips.isEmpty()) tips += "Keep sweeping slowly. Watch the live map for unscanned edges."
+    return tips
 }

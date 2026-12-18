@@ -71,7 +71,7 @@ object SfmProcessor {
         onProgress: (FrameProcessor.ProcessingProgress) -> Unit
     ): TriangleMesh? = withContext(Dispatchers.IO) {
         val spaceMode = scanMode == ScanMode.PHOTOS
-        val modeLabel = if (spaceMode) "Space" else "Photo SfM"
+        val modeLabel = if (spaceMode) "Photos → 3D" else "Photo SfM"
         onProgress(FrameProcessor.ProcessingProgress("Scanning captured frames...", 4, 0))
 
         if (!datasetDir.exists() || !datasetDir.isDirectory) {
@@ -390,7 +390,7 @@ object SfmProcessor {
         val mesh = sfm.mesh
         mesh.computeNormals()
         val scaleInfo = if (imported) "scale estimated — imported media has no depth data" else "metric"
-        val source = if (spaceMode) "Space" else "Photo SfM"
+        val source = if (spaceMode) "Photos → 3D" else "Photo SfM"
         val frameWord = if (spaceMode) "photos" else "frames"
         onProgress(
             FrameProcessor.ProcessingProgress(
@@ -458,7 +458,7 @@ object SfmProcessor {
         imported: Boolean,
         spaceMode: Boolean = false
     ): String {
-        val label = if (spaceMode) "Space" else "Photo SfM"
+        val label = if (spaceMode) "Photos → 3D" else "Photo SfM"
         if (solved.source != "photo SfM") {
             return "$label couldn't solve the camera path — rebuilt from AR tracking over %d frames (%,d triangles)".format(
                 registeredCount, triangleCount

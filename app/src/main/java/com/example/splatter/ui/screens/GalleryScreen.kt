@@ -63,6 +63,7 @@ import com.example.splatter.model.ScanSession
 import com.example.splatter.processor.MeshExporter
 import com.example.splatter.processor.PlyExporter
 import com.example.splatter.processor.room.RoomPlan
+import com.example.splatter.processor.space.SpaceMetadata
 import com.example.splatter.ui.theme.Amber
 import com.example.splatter.ui.theme.Coral
 import com.example.splatter.ui.theme.Fog
@@ -266,7 +267,7 @@ fun GalleryScreen(
             AlertDialog(
                 onDismissRequest = { showSpaceInfo = false },
                 containerColor = InkElevated,
-                title = { Text("Space from photos", color = Snow, fontWeight = FontWeight.Bold) },
+                title = { Text("Photos → 3D", color = Snow, fontWeight = FontWeight.Bold) },
                 text = {
                     Column {
                         Text(
@@ -283,7 +284,7 @@ fun GalleryScreen(
                         Spacer(Modifier.height(5.dp))
                         Text("• Use even light. Avoid mirrors, windows and dark corners.", color = Snow, fontSize = 12.sp)
                         Spacer(Modifier.height(5.dp))
-                        Text("• Scale is estimated because photos have no depth. Use live Room Map for a measured floor plan.", color = Snow, fontSize = 12.sp)
+                        Text("• Scale is estimated because photos have no depth. Use live Space or Room Map for measured plans.", color = Snow, fontSize = 12.sp)
                     }
                 },
                 confirmButton = {
@@ -316,9 +317,10 @@ private fun QuickActions(
             .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        QuickActionTile("📦", "Object\nscan", Mint, OnMint) { onStartMode(ScanMode.OBJECT) }
+        QuickActionTile("🧊", "Space\nscan", Mint, OnMint) { onStartMode(ScanMode.SPACE) }
+        QuickActionTile("📦", "Object\nscan", Snow, Ink) { onStartMode(ScanMode.OBJECT) }
         QuickActionTile("🏠", "Map a\nroom", Periwinkle, Ink) { onStartMode(ScanMode.ROOM) }
-        QuickActionTile("🖼", "Space\nfrom photos", Snow, Ink, onClick = onImportPhotos)
+        QuickActionTile("🖼", "Photos\n→ 3D", Snow, Ink, onClick = onImportPhotos)
         QuickActionTile("🎬", "Video\n→ 3D", Snow, Ink, onClick = onImportVideo)
         QuickActionTile("🌐", "360\nphoto", Amber, Ink) { onStartMode(ScanMode.PANORAMA) }
     }
@@ -434,6 +436,11 @@ private fun ScanGridCard(
         File(session.datasetDirPath, MeshExporter.MESH_GLB_FILENAME).takeIf { it.exists() }
     }
     val isRoomMap = roomPlanFile != null
+    val spaceMeta = remember(session.id) {
+        if (session.scanMode == ScanMode.SPACE) {
+            SpaceMetadata.load(File(session.datasetDirPath, SpaceMetadata.FILENAME))
+        } else null
+    }
 
     Card(
         modifier = Modifier
@@ -532,7 +539,7 @@ private fun ScanGridCard(
                                     when {
                                         isRoomMap -> "Open room map"
                                         panoramaFile != null -> "Open in 360°"
-                                        session.scanMode == ScanMode.PHOTOS -> "Open 3D space"
+                                        session.scanMode == ScanMode.SPACE || session.scanMode == ScanMode.PHOTOS -> "Open 3D space"
                                         else -> "Open in 360°"
                                     },
                                     color = Snow
@@ -645,6 +652,7 @@ private fun ScanGridCard(
                     text = when {
                         isRoomMap -> "Room map · %d frames".format(session.frameCount)
                         panoramaFile != null -> "equirect 360° · %d frames".format(session.frameCount)
+                        spaceMeta != null -> spaceMeta.summaryLine()
                         session.scanMode == ScanMode.PHOTOS ->
                             "3D space · %,d verts · %d photos".format(session.pointCount, session.frameCount)
                         isMesh -> "%,d verts · %d frames".format(session.pointCount, session.frameCount)
@@ -684,7 +692,7 @@ private fun ScanGridCard(
                         when {
                             isRoomMap -> "🗺 Open map"
                             panoramaFile != null -> "🌐 Open 360°"
-                            session.scanMode == ScanMode.PHOTOS -> "Open 3D space"
+                            session.scanMode == ScanMode.SPACE || session.scanMode == ScanMode.PHOTOS -> "Open 3D space"
                             hasModel -> "View 360°"
                             else -> "⚡ Process"
                         },
@@ -699,11 +707,12 @@ private fun ScanGridCard(
 }
 
 private fun modeLabel(mode: ScanMode, isRoomMap: Boolean = false): String = when (mode) {
+    ScanMode.SPACE -> "🧊 Space"
     ScanMode.OBJECT -> "📦 Object"
     ScanMode.ROOM -> if (isRoomMap) "🗺 Room Map" else "🏠 Room"
     ScanMode.PHOTO -> "📷 Photo Mesh"
     ScanMode.PHOTO_SFM -> "🔭 Photo SfM"
-    ScanMode.PHOTOS -> "🖼 Space"
+    ScanMode.PHOTOS -> "🖼 Photos → 3D"
     ScanMode.VIDEO -> "🎬 Video → 3D"
     ScanMode.PANORAMA -> "🌐 360 Photo"
 }
