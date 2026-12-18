@@ -116,9 +116,11 @@ class DepthMeshFuser(
         val fx = frame.fx; val fy = frame.fy
         val cx = frame.cx; val cy = frame.cy
 
-        for (v in 0 until h - 1 step stride) {
+        // Bound both axes by stride so the last quad never wraps into the
+        // next image row when stride is 2 or more.
+        for (v in 0 until h - stride step stride) {
             if (isFull) break
-            for (u in 0 until w - 1 step stride) {
+            for (u in 0 until w - stride step stride) {
                 if (isFull) break
                 val i00 = v * w + u
                 val i10 = i00 + stride

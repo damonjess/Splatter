@@ -76,18 +76,31 @@ class SpaceDiagnosticsReport {
     val overlapMedians = ArrayList<Float>()
     val overlapInliers = ArrayList<Float>()
 
-    // fusion
+    // fusion (confidence-weighted voxel signed-distance fusion)
     var minValidDepthFraction: Float = 1f
     val strideCounts = IntArray(9)
-    var quadsEvaluated: Int = 0
-    var fullQuadsEmitted: Int = 0
-    var partialQuadsEmitted: Int = 0
-    var quadsMissingDepth: Int = 0
-    var quadsOutOfRange: Int = 0
-    var quadsDepthJump: Int = 0
-    var quadsAlreadyCovered: Int = 0
+    var depthPointsInput: Int = 0
+    var depthPointsAccepted: Int = 0
+    var depthPointsRejectedRange: Int = 0
+    var depthPointsRejectedZeroWeight: Int = 0
+    var depthPointsRejectedLowConfidence: Int = 0
+    var voxelSizeM: Float = 0f
+    var voxelsAllocated: Int = 0
+    var voxelsMultiView: Int = 0
+    var surfaceCells: Int = 0
+    var trianglesGenerated: Int = 0
+    var trianglesRejectedDegenerate: Int = 0
     var rawTriangleCount: Int = 0
     var rawVertexCount: Int = 0
+
+    // geometry cleanup
+    var rawMeshStats: SpaceMeshStats.Summary? = null
+    var cleanupStats: SpaceMeshCleaner.CleanStats? = null
+    var holesDetected: Int = 0
+    var holesFilled: Int = 0
+    var holeFillTriangles: Int = 0
+    var strayComponentsRemoved: Int = 0
+    var strayTrianglesRemoved: Int = 0
 
     // mesh + texture
     var meshStats: SpaceMeshStats.Summary? = null
@@ -181,15 +194,43 @@ class SpaceDiagnosticsReport {
             strideCounts.withIndex().filter { it.value > 0 }
                 .joinToString(",") { "${it.index}:${it.value}" }
         )
-        diag.line("quads_evaluated", quadsEvaluated)
-        diag.line("full_quads_emitted", fullQuadsEmitted)
-        diag.line("partial_quads_emitted", partialQuadsEmitted)
-        diag.line("quads_missing_depth", quadsMissingDepth)
-        diag.line("quads_out_of_range", quadsOutOfRange)
-        diag.line("quads_depth_jump", quadsDepthJump)
-        diag.line("quads_already_covered", quadsAlreadyCovered)
+        diag.line("depth_points_input", depthPointsInput)
+        diag.line("depth_points_accepted", depthPointsAccepted)
+        diag.line("depth_points_rejected_range", depthPointsRejectedRange)
+        diag.line("low_confidence_pixels_masked", depthPointsRejectedLowConfidence)
+        diag.line("depth_points_rejected_zero_weight", depthPointsRejectedZeroWeight)
+        diag.line("mesher", "sparse_tsdf_marching_tetrahedra")
+        diag.line("voxel_size_m", voxelSizeM)
+        diag.line("voxels_allocated", voxelsAllocated)
+        diag.line("voxels_multi_view", voxelsMultiView)
+        diag.line("surface_cells", surfaceCells)
+        diag.line("triangles_generated", trianglesGenerated)
+        diag.line("triangles_rejected_degenerate", trianglesRejectedDegenerate)
         diag.line("raw_triangles", rawTriangleCount)
         diag.line("raw_vertices", rawVertexCount)
+
+        diag.section("cleanup")
+        val raw = rawMeshStats
+        if (raw != null) {
+            diag.line("boundary_edges_before", raw.boundaryEdges)
+            diag.line("connected_components_before", raw.connectedComponents)
+            diag.line("non_manifold_edges_before", raw.nonManifoldEdges)
+            diag.line("surface_area_before_m2", raw.surfaceAreaM2)
+        }
+        val clean = cleanupStats
+        if (clean != null) {
+            diag.line("degenerate_triangles_removed", clean.degenerateRemoved)
+            diag.line("duplicate_triangles_removed", clean.duplicateRemoved)
+            diag.line("non_manifold_triangles_removed", clean.nonManifoldRemoved)
+            diag.line("spike_triangles_removed", clean.spikeRemoved)
+            diag.line("removed_fragments", clean.fragmentsRemoved)
+            diag.line("removed_fragment_triangles", clean.fragmentTrianglesRemoved)
+        }
+        diag.line("holes_detected", holesDetected)
+        diag.line("holes_filled", holesFilled)
+        diag.line("hole_fill_triangles", holeFillTriangles)
+        diag.line("stray_components_removed", strayComponentsRemoved)
+        diag.line("stray_triangles_removed", strayTrianglesRemoved)
 
         diag.section("mesh")
         val mesh = meshStats

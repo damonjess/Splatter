@@ -65,6 +65,26 @@ object DepthFilters {
         return stride.coerceIn(1, 8)
     }
 
+    /**
+     * Chooses a dense sampling stride for voxel fusion so sampled points are
+     * at most [maxSpacingFraction] of [voxelSizeMeters] apart. Sparse sampling
+     * leaves voxel corners unobserved, which shows up as pinholes and open
+     * boundaries in the extracted surface.
+     */
+    fun suggestStrideForVoxel(
+        medianDepthM: Float,
+        fx: Float,
+        voxelSizeMeters: Float,
+        maxSpacingFraction: Float = 0.75f,
+        maxStride: Int = 4
+    ): Int {
+        if (fx <= 0f || medianDepthM <= 0f || voxelSizeMeters <= 0f) return 1
+        val spacingM = medianDepthM / fx
+        val targetM = voxelSizeMeters * maxSpacingFraction
+        val stride = kotlin.math.floor((targetM / spacingM).toDouble()).toInt()
+        return stride.coerceIn(1, maxStride.coerceAtLeast(1))
+    }
+
     /** Median of the valid depth values (mm); 0 if none are valid. */
     fun medianDepthMm(depth: ShortArray, sampleStep: Int = 7): Int {
         val values = mutableListOf<Int>()

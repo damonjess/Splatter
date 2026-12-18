@@ -10,7 +10,6 @@ import com.example.splatter.processor.FrameProcessor
 import com.example.splatter.processor.PhotogrammetryProcessor
 import com.example.splatter.processor.mesh.DepthFilters
 import com.example.splatter.processor.mesh.DepthFrame
-import com.example.splatter.processor.mesh.DepthMeshFuser
 import com.example.splatter.processor.mesh.GlbWriter
 import com.example.splatter.processor.mesh.MeshColorBaker
 import com.example.splatter.processor.mesh.MeshIo
@@ -32,8 +31,9 @@ import java.nio.ByteOrder
  *
  *  1. Pick spatial keyframes from the saved ARCore frames.
  *  2. Filter raw depth by confidence + median and fuse frames with
- *     [DepthMeshFuser] in one ARCore world frame (rooms stay aligned).
- *  3. Clean, smooth and normalise the mesh.
+ *     [SpaceVoxelFuser] (sparse confidence-weighted TSDF) in one ARCore world
+ *     frame so overlapping views reinforce one shared surface.
+ *  3. Clean, fill small planar holes, smooth and normalise the mesh.
  *  4. Measure rooms/doorways/walls with [SpaceLayoutBuilder] and save the plan.
  *  5. Balance photo exposure, bake one multi-view texture atlas with
  *     perspective-correct projection and occlusion checks, and write
@@ -76,7 +76,9 @@ object SpaceReconstructor {
     private class PreparedDepth(
         val frame: DepthFrame,
         val confidenceUsed: Boolean,
-        val validFraction: Float
+        val validFraction: Float,
+        val confidenceWeights: FloatArray?,
+        val lowConfidenceMaskedPixels: Int
     )
 
     private class ColorView(
@@ -229,11 +231,9 @@ object SpaceReconstructor {
         )
 
         // ---- depth fusion ----
-        val fuser = DepthMeshFuser(
+        val fuser = SpaceVoxelFuser(
             voxelSize = config.voxelSizeMeters,
-            maxTriangles = config.maxTriangles,
-            minComponentTriangles = config.minComponentTriangles,
-            depthToleranceFactor = config.depthToleranceFactor
+            maxTriangles = config.maxTriangles
         )
         var fusedFrames = 0
         var fusionSkippedOverlap = 0
@@ -245,18 +245,16 @@ object SpaceReconstructor {
         var confidenceUsedFrames = 0
         var confidenceMissingFrames = 0
         val strideCounts = IntArray(9)
-        var quadsEvaluated = 0
-        var fullQuadsEmitted = 0
-        var partialQuadsEmitted = 0
-        var quadsMissingDepth = 0
-        var quadsOutOfRange = 0
-        var quadsDepthJump = 0
-        var quadsAlreadyCovered = 0
+        var depthPointsInput = 0
+        var depthPointsAccepted = 0
+        var depthPointsRejectedRange = 0
+        var depthPointsRejectedZeroWeight = 0
+        var lowConfidenceMaskedPixels = 0
         var minValidDepthFraction = 1f
         for ((index, frame) in geometryFrames.withIndex()) {
             ensureActive()
             if (fuser.isFull) {
-                Log.i(TAG, "Triangle cap reached after ${index + 1}/${geometryFrames.size} frames")
+                Log.i(TAG, "Voxel budget reached after ${index + 1}/${geometryFrames.size} frames")
                 break
             }
             val prepared = prepareDepth(datasetDir, frame, config, median = true)
@@ -306,29 +304,28 @@ object SpaceReconstructor {
             if (prepared.validFraction < minValidDepthFraction) minValidDepthFraction = prepared.validFraction
             val medianDepthM = DepthFilters.medianDepthMm(currentDepth.depthMm) / 1000f
             val stride = if (medianDepthM > 0f) {
-                DepthFilters.suggestStride(medianDepthM, currentDepth.fx, config.voxelSizeMeters * 1.5f)
+                DepthFilters.suggestStrideForVoxel(medianDepthM, currentDepth.fx, config.voxelSizeMeters)
             } else 1
             strideCounts[stride.coerceIn(0, 8)]++
             val fused = fuser.fuseFrame(
                 frame = currentDepth,
                 minDepthM = config.minDepthMeters,
                 maxDepthM = config.maxDepthMeters,
-                stride = stride
+                stride = stride,
+                confidence = prepared.confidenceWeights
             )
             fusedFrames++
-            quadsEvaluated += fused.quadsEvaluated
-            fullQuadsEmitted += fused.fullQuadsEmitted
-            partialQuadsEmitted += fused.partialQuadsEmitted
-            quadsMissingDepth += fused.quadsMissingDepth
-            quadsOutOfRange += fused.quadsOutOfRange
-            quadsDepthJump += fused.quadsDepthJump
-            quadsAlreadyCovered += fused.quadsAlreadyCovered
+            depthPointsInput += fused.pointsInput
+            depthPointsAccepted += fused.pointsAccepted
+            depthPointsRejectedRange += fused.pointsRejectedRange
+            depthPointsRejectedZeroWeight += fused.pointsRejectedZeroWeight
+            lowConfidenceMaskedPixels += prepared.lowConfidenceMaskedPixels
             val percent = 8 + ((index + 1).toFloat() / geometryFrames.size * 46).toInt()
             onProgress(
                 FrameProcessor.ProcessingProgress(
                     currentStep = "Fusing depth frame ${index + 1}/${geometryFrames.size}...",
                     progressPercent = percent.coerceAtMost(54),
-                    pointCount = fuser.vertexCount
+                    pointCount = fuser.voxelCount
                 )
             )
         }
@@ -344,15 +341,22 @@ object SpaceReconstructor {
         report.overlapInliers.addAll(overlapInliers)
         for (i in report.strideCounts.indices) report.strideCounts[i] = strideCounts[i]
         report.minValidDepthFraction = minValidDepthFraction
-        report.quadsEvaluated = quadsEvaluated
-        report.fullQuadsEmitted = fullQuadsEmitted
-        report.partialQuadsEmitted = partialQuadsEmitted
-        report.quadsMissingDepth = quadsMissingDepth
-        report.quadsOutOfRange = quadsOutOfRange
-        report.quadsDepthJump = quadsDepthJump
-        report.quadsAlreadyCovered = quadsAlreadyCovered
+        report.depthPointsInput = depthPointsInput
+        report.depthPointsAccepted = depthPointsAccepted
+        report.depthPointsRejectedRange = depthPointsRejectedRange
+        report.depthPointsRejectedZeroWeight = depthPointsRejectedZeroWeight
+        report.depthPointsRejectedLowConfidence = lowConfidenceMaskedPixels
+        report.voxelSizeM = config.voxelSizeMeters
 
-        var mesh = fuser.buildMesh()
+        val buildResult = fuser.buildMesh()
+        val buildStats = buildResult.stats
+        report.voxelsAllocated = buildStats.voxelsUsed
+        report.voxelsMultiView = buildStats.voxelsMultiView
+        report.surfaceCells = buildStats.surfaceCells
+        report.trianglesGenerated = buildStats.trianglesGenerated
+        report.trianglesRejectedDegenerate = buildStats.trianglesRejectedDegenerate
+
+        var mesh = buildResult.mesh
         report.rawTriangleCount = mesh.triangleCount
         report.rawVertexCount = mesh.vertexCount
         if (mesh.triangleCount == 0) {
@@ -361,26 +365,33 @@ object SpaceReconstructor {
             Log.w(TAG, "Space mesh came out empty")
             return@withContext null
         }
+        val rawMeshStats = SpaceMeshStats.summarize(mesh)
+        report.rawMeshStats = rawMeshStats
 
         onProgress(FrameProcessor.ProcessingProgress("Cleaning and smoothing mesh...", 57, mesh.vertexCount))
-        mesh = SpaceMeshCleaner.clean(mesh, config.minComponentTriangles)
+        val cleanResult = SpaceMeshCleaner.cleanWithStats(
+            mesh,
+            SpaceMeshCleaner.CleanOptions(
+                minComponentTriangles = config.minComponentTriangles,
+                maxEdgeLengthMeters = config.voxelSizeMeters * 2.5f,
+                minEdgeAltitudeMeters = config.voxelSizeMeters * 0.04f
+            )
+        )
+        mesh = cleanResult.mesh
+        report.cleanupStats = cleanResult.stats
         if (mesh.triangleCount == 0) {
             report.failureReason = "empty_cleaned_mesh"
             SpaceDiagnostics.save(datasetDir, report.build())
             return@withContext null
         }
-        // Drop floating fragments relative to the whole capture (for example a
-        // stray 2,000-triangle island beside a 700,000-triangle room).
-        mesh = SpaceMeshCleaner.keepMainComponents(mesh, minTriangles = 160, minFraction = 0.01f)
-        if (mesh.triangleCount == 0) {
-            report.failureReason = "empty_main_components"
-            SpaceDiagnostics.save(datasetDir, report.build())
-            return@withContext null
-        }
+        onProgress(FrameProcessor.ProcessingProgress("Repairing small holes...", 59, mesh.vertexCount))
+        val holeResult = SpaceMeshCleaner.fillSmallHoles(mesh)
+        mesh = holeResult.mesh
+        report.holesDetected = holeResult.holesDetected
+        report.holesFilled = holeResult.holesFilled
+        report.holeFillTriangles = holeResult.trianglesAdded
         mesh.laplacianSmooth(iterations = config.smoothingIterations.coerceAtLeast(0), alpha = config.smoothingAlpha)
         mesh.computeNormals()
-        val meshStats = SpaceMeshStats.summarize(mesh)
-        report.meshStats = meshStats
 
         val stats = SpaceCaptureStatsStore.load(datasetDir)
 
@@ -400,6 +411,30 @@ object SpaceReconstructor {
             Log.w(TAG, "Layout measurement failed: ${e.message}")
             null
         }
+        // Remove only whole components lying almost entirely outside the
+        // measured room bounds. Objects inside the room are never clipped.
+        if (layout != null) {
+            val prune = SpaceMeshCleaner.pruneOutsideRoom(
+                mesh = mesh,
+                layout = layout,
+                marginHorizontalMeters = if (config.isOutdoor) 0.8f else 0.4f,
+                marginVerticalMeters = if (config.isOutdoor) 0.5f else 0.35f,
+                outdoor = config.isOutdoor
+            )
+            report.strayComponentsRemoved = prune.componentsRemoved
+            report.strayTrianglesRemoved = prune.trianglesRemoved
+            if (prune.trianglesRemoved > 0) {
+                mesh = prune.mesh
+                if (mesh.triangleCount == 0) {
+                    report.failureReason = "empty_pruned_mesh"
+                    SpaceDiagnostics.save(datasetDir, report.build())
+                    return@withContext null
+                }
+            }
+        }
+        mesh.computeNormals()
+        val meshStats = SpaceMeshStats.summarize(mesh)
+        report.meshStats = meshStats
         if (layout != null) {
             try {
                 File(datasetDir, SpaceLayout.FILENAME).writeText(layout.toText())
@@ -764,15 +799,22 @@ object SpaceReconstructor {
     ): PreparedDepth? {
         val depth = loadDepth(datasetDir, frame.timestamp) ?: return null
         val confidence = loadConfidenceFile(datasetDir, frame.timestamp, depth.width, depth.height)
+        var maskedPixels = 0
         if (confidence != null) {
+            val threshold = config.confidenceThreshold
+            for (i in depth.values.indices) {
+                val c = confidence[i].toInt() and 0xFF
+                if (depth.values[i].toInt() != 0 && c < threshold) maskedPixels++
+            }
             PhotogrammetryProcessor.maskLowConfidenceDepth(
-                depth.values, confidence, config.confidenceThreshold
+                depth.values, confidence, threshold
             )
         }
+        val maskedValues = depth.values
         val values = if (median) {
-            DepthFilters.medianFilter3x3(depth.values, depth.width, depth.height)
+            DepthFilters.medianFilter3x3(maskedValues, depth.width, depth.height)
         } else {
-            depth.values
+            maskedValues
         }
         val intrinsics = DepthIntrinsics.fromImage(
             frame.fx, frame.fy, frame.cx, frame.cy,
@@ -786,6 +828,23 @@ object SpaceReconstructor {
             if (mm in minMm..maxMm) valid++
         }
         val validFraction = if (values.isEmpty()) 0f else valid.toFloat() / values.size
+        // Confidence weights: high-confidence pixels weigh more; pixels that
+        // were masked by confidence are rejected; pixels recovered by the
+        // median filter from neighbours get a moderate weight.
+        val weights: FloatArray? = if (confidence != null) {
+            val weightsOut = FloatArray(values.size)
+            for (i in values.indices) {
+                if (values[i].toInt() == 0) continue
+                weightsOut[i] = if (maskedValues[i].toInt() != 0) {
+                    ((confidence[i].toInt() and 0xFF) / 255f).coerceAtLeast(0.08f)
+                } else {
+                    0.35f
+                }
+            }
+            weightsOut
+        } else {
+            null
+        }
         return PreparedDepth(
             frame = DepthFrame(
                 depthMm = values,
@@ -798,7 +857,9 @@ object SpaceReconstructor {
                 cy = intrinsics.cy
             ),
             confidenceUsed = confidence != null,
-            validFraction = validFraction
+            validFraction = validFraction,
+            confidenceWeights = weights,
+            lowConfidenceMaskedPixels = maskedPixels
         )
     }
 
