@@ -1,5 +1,7 @@
 package com.example.splatter.model
 
+import com.example.splatter.processor.space.SpaceLimits
+
 enum class ScanMode(
     val id: String,
     val displayName: String,
@@ -46,7 +48,7 @@ enum class ScanMode(
         minDepthMeters = 0.3f,
         maxDepthMeters = 7.0f,
         voxelSizeMeters = 0.014f,
-        maxPointLimit = 2_200_000,
+        maxPointLimit = SpaceLimits.MAX_TRIANGLES,
         enablePlaneDetection = true,
         detailLevelText = "Live textured 3D space • floors, walls, ceilings, rooms",
         scanDurationText = "Walk slowly and sweep walls, floor and ceiling",

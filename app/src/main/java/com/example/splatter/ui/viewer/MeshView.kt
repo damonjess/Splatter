@@ -38,6 +38,8 @@ class MeshView @JvmOverloads constructor(
     var measureMode = false
     /** Called on the UI thread with viewport pixel coordinates for a single tap. */
     var onPickRequest: ((Float, Float) -> Unit)? = null
+    /** Called on the UI thread when a touch or mode change stops turntable spin. */
+    var onSpinStopped: (() -> Unit)? = null
 
     // ---- turntable ----
     private var autoRotate = false
@@ -200,11 +202,6 @@ class MeshView @JvmOverloads constructor(
         }
     }
 
-    fun copyCameraSnapshot(viewOut: FloatArray, projOut: FloatArray): Boolean =
-        renderer.copyCameraSnapshot(viewOut, projOut)
-
-    fun copyCameraPosition(out: FloatArray) = renderer.copyCameraPosition(out)
-
     fun copyCamera(viewOut: FloatArray, projOut: FloatArray, posOut: FloatArray): Boolean =
         renderer.copyCamera(viewOut, projOut, posOut)
 
@@ -243,10 +240,19 @@ class MeshView @JvmOverloads constructor(
     }
 
     private fun stopMotion() {
+        val wasRotating = autoRotate
         autoRotate = false
         inertia = false
         removeCallbacks(turntableTicker)
         removeCallbacks(inertiaTicker)
+        if (wasRotating) onSpinStopped?.invoke()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopMotion()
+        velocityTracker?.recycle()
+        velocityTracker = null
+        super.onDetachedFromWindow()
     }
 
     /**

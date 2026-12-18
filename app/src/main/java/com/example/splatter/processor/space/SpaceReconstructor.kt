@@ -188,6 +188,10 @@ object SpaceReconstructor {
         onProgress(FrameProcessor.ProcessingProgress("Cleaning and smoothing mesh...", 57, mesh.vertexCount))
         mesh = SpaceMeshCleaner.clean(mesh, config.minComponentTriangles)
         if (mesh.triangleCount == 0) return@withContext null
+        // Drop floating fragments relative to the whole capture (for example a
+        // stray 2,000-triangle island beside a 700,000-triangle room).
+        mesh = SpaceMeshCleaner.keepMainComponents(mesh, minTriangles = 160, minFraction = 0.01f)
+        if (mesh.triangleCount == 0) return@withContext null
         mesh.laplacianSmooth(iterations = config.smoothingIterations.coerceAtLeast(0), alpha = config.smoothingAlpha)
         mesh.computeNormals()
 

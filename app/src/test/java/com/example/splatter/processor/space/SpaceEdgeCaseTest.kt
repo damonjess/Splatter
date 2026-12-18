@@ -1,5 +1,6 @@
 package com.example.splatter.processor.space
 
+import com.example.splatter.model.ScanMode
 import com.example.splatter.model.SpaceScanType
 import com.example.splatter.processor.MeshExporter
 import com.example.splatter.processor.mesh.TriangleMesh
@@ -40,6 +41,16 @@ class SpaceEdgeCaseTest {
         val copy = TriangleMesh(out, mesh.colors.copyOf(), mesh.triangles.copyOf())
         copy.computeNormals()
         return copy
+    }
+
+    @Test
+    fun `triangle limits agree across scan mode configs and atlas budget`() {
+        assertEquals(SpaceLimits.MAX_TRIANGLES, ScanMode.SPACE.maxPointLimit)
+        for (type in SpaceScanType.entries) {
+            val config = SpaceConfigs.forType(type)
+            assertTrue("${type.id} triangles=${config.maxTriangles}", config.maxTriangles in 1..SpaceLimits.MAX_TRIANGLES)
+            assertTrue("${type.id} atlas=${config.atlasMaxSize}", config.atlasMaxSize <= SpaceLimits.MAX_ATLAS_SIZE)
+        }
     }
 
     @Test

@@ -28,6 +28,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -225,7 +226,6 @@ fun SpaceViewerScreen(
     mesh: TriangleMesh,
     onBackClicked: () -> Unit
 ) {
-    val context = LocalContext.current
     val dir = remember(session.datasetDirPath) { File(session.datasetDirPath) }
     val bounds = remember(mesh) { meshBounds(mesh) }
     val scope = rememberCoroutineScope()
@@ -246,6 +246,7 @@ fun SpaceViewerScreen(
     var pendingPoint by remember { mutableStateOf<FloatArray?>(null) }
     var lines by remember { mutableStateOf<List<SpaceMeasurementLine>>(emptyList()) }
     var pickNote by remember { mutableStateOf<String?>(null) }
+    var pickBusy by remember { mutableStateOf(false) }
     var meshViewRef by remember { mutableStateOf<MeshView?>(null) }
 
     LaunchedEffect(dir, mesh) {
@@ -292,11 +293,32 @@ fun SpaceViewerScreen(
 
     fun saveLines(newLines: List<SpaceMeasurementLine>) {
         lines = newLines
-        scope.launch(Dispatchers.IO) { SpaceMeasurementsStore.save(dir, newLines) }
+        // The file is tiny; write it now so rapid edits can never land out of order.
+        SpaceMeasurementsStore.save(dir, newLines)
+    }
+
+    fun exitMeasureMode() {
+        measureMode = false
+        pendingPoint = null
+        pickNote = null
+    }
+
+    fun exitWalk(view: MeshView) {
+        if (walk) {
+            walk = false
+            view.setWalkMode(false, 0f, 0f, 0f)
+        }
+    }
+
+    fun stopSpin(view: MeshView) {
+        if (spin) {
+            spin = false
+            view.setAutoRotate(false)
+        }
     }
 
     fun handlePick(px: Float, py: Float) {
-        if (!measureMode) return
+        if (!measureMode || pickBusy) return
         val view = meshViewRef ?: return
         val w = view.width
         val h = view.height
@@ -309,25 +331,31 @@ fun SpaceViewerScreen(
         val ndcY = 1f - 2f * py / h
         val ray = SpaceRayPicker.rayFromNdc(ndcX, ndcY, viewM, projM, camPos) ?: return
         val ignoreY = if (cutaway) ceilingCutYFor(layout, bounds) else null
-        val hit = SpaceRayPicker.pick(
-            mesh = mesh,
-            origin = floatArrayOf(ray[0], ray[1], ray[2]),
-            direction = floatArrayOf(ray[3], ray[4], ray[5]),
-            ignoreAboveY = ignoreY
-        )
-        if (hit == null) {
-            pickNote = "No surface at that spot. Tap on the model."
-            return
-        }
-        val first = pendingPoint
-        if (first == null) {
-            pendingPoint = hit
-            pickNote = "First point set. Tap the second point."
-        } else {
-            val line = SpaceMeasurementLine(first.copyOf(), hit.copyOf())
-            pendingPoint = null
-            pickNote = "Distance ≈ ${line.formatted()}"
-            saveLines(lines + line)
+        val origin = floatArrayOf(ray[0], ray[1], ray[2])
+        val direction = floatArrayOf(ray[3], ray[4], ray[5])
+        // The mesh can hold up to a million triangles: pick off the UI thread.
+        pickBusy = true
+        pickNote = "Picking surface…"
+        scope.launch {
+            val hit = withContext(Dispatchers.Default) {
+                SpaceRayPicker.pick(mesh, origin, direction, ignoreY)
+            }
+            pickBusy = false
+            if (!measureMode) return@launch
+            if (hit == null) {
+                pickNote = "No surface at that spot. Tap on the model."
+                return@launch
+            }
+            val first = pendingPoint
+            if (first == null) {
+                pendingPoint = hit
+                pickNote = "First point set. Tap the second point."
+            } else {
+                val line = SpaceMeasurementLine(first.copyOf(), hit.copyOf())
+                pendingPoint = null
+                pickNote = "Distance ≈ ${line.formatted()}"
+                saveLines(lines + line)
+            }
         }
     }
 
@@ -358,21 +386,10 @@ fun SpaceViewerScreen(
         meshViewRef?.setMeasureOverlay(pts)
     }
     LaunchedEffect(tab) {
-        if (tab != SPACE_TAB_VIEW && measureMode) measureMode = false
+        if (tab != SPACE_TAB_VIEW && measureMode) exitMeasureMode()
     }
-
-    fun exitWalk(view: MeshView) {
-        if (walk) {
-            walk = false
-            view.setWalkMode(false, 0f, 0f, 0f)
-        }
-    }
-
-    fun stopSpin(view: MeshView) {
-        if (spin) {
-            spin = false
-            view.setAutoRotate(false)
-        }
+    DisposableEffect(Unit) {
+        onDispose { meshViewRef?.clearPhotoTexture() }
     }
 
     val confidence = layout?.confidence ?: metadata?.confidence ?: SpaceConfidence.LOW
@@ -386,6 +403,7 @@ fun SpaceViewerScreen(
                 MeshView(ctx).also { view ->
                     view.setMesh(mesh)
                     view.onPickRequest = { x, y -> handlePick(x, y) }
+                    view.onSpinStopped = { spin = false }
                     meshViewRef = view
                 }
             },
@@ -502,7 +520,7 @@ fun SpaceViewerScreen(
                                     } else {
                                         stopSpin(view)
                                         view.setAutoRotate(false)
-                                        measureMode = false
+                                        exitMeasureMode()
                                         cutaway = false
                                         val room = layout?.rooms?.maxByOrNull { it.areaM2 }
                                         val sx = room?.centerX ?: ((bounds[0] + bounds[3]) * 0.5f)
@@ -543,16 +561,16 @@ fun SpaceViewerScreen(
                                     view.setAutoRotate(spin)
                                 }
                                 SpaceChip("Measure", measureMode, Modifier.weight(1f)) {
-                                    measureMode = !measureMode
                                     if (measureMode) {
+                                        exitMeasureMode()
+                                    } else {
+                                        pendingPoint = null
                                         pickNote = null
+                                        measureMode = true
                                         meshViewRef?.let { view ->
                                             stopSpin(view)
                                             exitWalk(view)
                                         }
-                                    } else {
-                                        pendingPoint = null
-                                        pickNote = null
                                     }
                                 }
                             }
@@ -668,24 +686,37 @@ fun SpaceViewerScreen(
                                                     )
                                                 }
                                             }
-                                            Spacer(Modifier.height(4.dp))
+                                        }
+
+                                        if (pendingPoint != null || lines.isNotEmpty()) {
+                                            Spacer(Modifier.height(6.dp))
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                SpaceChip("Undo", false, Modifier.weight(1f)) {
+                                                SpaceChip(
+                                                    if (pendingPoint != null) "Cancel point" else "Undo",
+                                                    false,
+                                                    Modifier.weight(1f)
+                                                ) {
                                                     if (pendingPoint != null) {
-                                                        pendingPoint = null
-                                                        pickNote = null
+                                                        if (!pickBusy) {
+                                                            pendingPoint = null
+                                                            pickNote = null
+                                                        }
                                                     } else if (lines.isNotEmpty()) {
                                                         saveLines(lines.dropLast(1))
                                                         pickNote = null
                                                     }
                                                 }
-                                                SpaceChip("Clear", false, Modifier.weight(1f)) {
-                                                    pendingPoint = null
-                                                    pickNote = null
-                                                    saveLines(emptyList())
+                                                if (lines.isNotEmpty()) {
+                                                    SpaceChip("Clear", false, Modifier.weight(1f)) {
+                                                        if (!pickBusy) {
+                                                            pendingPoint = null
+                                                            pickNote = null
+                                                        }
+                                                        saveLines(emptyList())
+                                                    }
                                                 }
                                             }
                                         }
@@ -845,129 +876,142 @@ fun SpaceViewerScreen(
                             )
                         }
 
-                        SPACE_TAB_EXPORT -> {
-                            val glb = File(dir, SpaceReconstructor.GLB_FILENAME)
-                            val ply = File(dir, SpaceReconstructor.PLY_FILENAME)
-                            val obj = File(dir, SpaceReconstructor.OBJ_FILENAME)
-                            val svg = File(dir, SpaceLayout.SVG_FILENAME)
-                            val glbReady = glb.isFile
-                            val plyReady = ply.isFile
-                            val objReady = obj.isFile
-                            val svgReady = svg.isFile
-                            var bundleBusy by remember { mutableStateOf(false) }
-
-                            Text(
-                                "Textured 3D exports reopen in Blender, 3D viewers and other scan apps. The OBJ bundle is a zip with the OBJ, MTL and atlas JPEG.",
-                                color = Fog,
-                                fontSize = 10.sp,
-                                lineHeight = 14.sp
-                            )
-                            Spacer(Modifier.height(10.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                SpaceActionButton("Save GLB", Mint, OnMint, glbReady, Modifier.weight(1f)) {
-                                    val ok = MeshExporter.exportFileToDownloads(context, glb, session.title)
-                                    Toast.makeText(
-                                        context,
-                                        if (ok) "Saved ${session.title}.glb to Downloads/Splatter3D" else "Failed to save GLB",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                                SpaceActionButton("Share GLB", Periwinkle, Ink, glbReady, Modifier.weight(1f)) {
-                                    MeshExporter.shareFile(context, glb, session.title)
-                                }
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                SpaceActionButton(
-                                    if (bundleBusy) "Building…" else "Save OBJ zip",
-                                    Mint, OnMint, objReady && !bundleBusy, Modifier.weight(1f)
-                                ) {
-                                    bundleBusy = true
-                                    scope.launch {
-                                        val zip = File(context.cacheDir, "space_obj_${session.id}.zip")
-                                        val ok = MeshExporter.writeObjBundle(dir, zip)
-                                        if (ok) {
-                                            val saved = withContext(Dispatchers.IO) {
-                                                MeshExporter.exportFileToDownloads(context, zip, session.title)
-                                            }
-                                            Toast.makeText(
-                                                context,
-                                                if (saved) "Saved OBJ bundle to Downloads/Splatter3D" else "Failed to save OBJ bundle",
-                                                Toast.LENGTH_LONG
-                                            ).show()
-                                        } else {
-                                            Toast.makeText(context, "Could not build the OBJ bundle", Toast.LENGTH_SHORT).show()
-                                        }
-                                        bundleBusy = false
-                                    }
-                                }
-                                SpaceActionButton(
-                                    "Share OBJ zip",
-                                    Periwinkle, Ink, objReady && !bundleBusy, Modifier.weight(1f)
-                                ) {
-                                    bundleBusy = true
-                                    scope.launch {
-                                        val zip = File(context.cacheDir, "space_obj_${session.id}.zip")
-                                        val ok = MeshExporter.writeObjBundle(dir, zip)
-                                        if (ok) MeshExporter.shareFile(context, zip, "${session.title}_space")
-                                        else Toast.makeText(context, "Could not build the OBJ bundle", Toast.LENGTH_SHORT).show()
-                                        bundleBusy = false
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                SpaceActionButton("Save PLY", Amber, Ink, plyReady, Modifier.weight(1f)) {
-                                    val ok = MeshExporter.exportFileToDownloads(context, ply, session.title)
-                                    Toast.makeText(
-                                        context,
-                                        if (ok) "Saved ${ply.name} to Downloads/Splatter3D" else "Failed to save PLY",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                                SpaceActionButton("Save plan SVG", Periwinkle, Ink, svgReady, Modifier.weight(1f)) {
-                                    val ok = RoomPlanExporter.saveSvgToDownloads(context, svg, "${session.title}_space")
-                                    Toast.makeText(
-                                        context,
-                                        if (ok) "Saved plan SVG to Downloads/Splatter3D" else "Failed to save plan SVG",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                SpaceActionButton("Share plan SVG", Snow.copy(alpha = 0.10f), Snow, svgReady, Modifier.weight(1f)) {
-                                    RoomPlanExporter.shareSvg(context, svg, "${session.title}_space")
-                                }
-                                Spacer(Modifier.weight(1f))
-                            }
-                            if (!glbReady || !objReady || !svgReady) {
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    "Some export formats are not available for this capture. The scan was saved without them.",
-                                    color = Fog,
-                                    fontSize = 10.sp,
-                                    lineHeight = 14.sp
-                                )
-                            }
-                        }
+                        SPACE_TAB_EXPORT -> SpaceExportTab(session, dir)
                     }
                 }
             }
         }
+    }
+}
+
+/** Export actions. All file copies and archive writes run off the UI thread. */
+@Composable
+private fun SpaceExportTab(session: ScanSession, dir: File) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val glb = remember(dir) { File(dir, SpaceReconstructor.GLB_FILENAME) }
+    val ply = remember(dir) { File(dir, SpaceReconstructor.PLY_FILENAME) }
+    val obj = remember(dir) { File(dir, SpaceReconstructor.OBJ_FILENAME) }
+    val svg = remember(dir) { File(dir, SpaceLayout.SVG_FILENAME) }
+    val glbReady = glb.isFile
+    val plyReady = ply.isFile
+    val objReady = obj.isFile
+    val svgReady = svg.isFile
+    var bundleBusy by remember { mutableStateOf(false) }
+
+    fun exportFile(work: () -> Boolean, successMessage: String, failMessage: String) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { work() }
+            Toast.makeText(context, if (ok) successMessage else failMessage, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    Text(
+        "Textured 3D exports reopen in Blender, 3D viewers and other scan apps. The OBJ bundle is a zip with the OBJ, MTL and atlas JPEG.",
+        color = Fog,
+        fontSize = 10.sp,
+        lineHeight = 14.sp
+    )
+    Spacer(Modifier.height(10.dp))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        SpaceActionButton("Save GLB", Mint, OnMint, glbReady, Modifier.weight(1f)) {
+            exportFile(
+                { MeshExporter.exportFileToDownloads(context, glb, session.title) },
+                "Saved GLB to Downloads/Splatter3D",
+                "Failed to save GLB"
+            )
+        }
+        SpaceActionButton("Share GLB", Periwinkle, Ink, glbReady, Modifier.weight(1f)) {
+            MeshExporter.shareFile(context, glb, session.title)
+        }
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        SpaceActionButton(
+            if (bundleBusy) "Building…" else "Save OBJ zip",
+            Mint, OnMint, objReady && !bundleBusy, Modifier.weight(1f)
+        ) {
+            bundleBusy = true
+            scope.launch {
+                val zip = File(context.cacheDir, "space_obj_bundle.zip")
+                val result = withContext(Dispatchers.IO) {
+                    when {
+                        !MeshExporter.writeObjBundle(dir, zip) -> 0
+                        MeshExporter.exportFileToDownloads(context, zip, session.title) -> 1
+                        else -> 2
+                    }
+                }
+                val message = when (result) {
+                    1 -> "Saved OBJ bundle to Downloads/Splatter3D"
+                    2 -> "Failed to save OBJ bundle"
+                    else -> "Could not build the OBJ bundle"
+                }
+                Toast.makeText(
+                    context, message,
+                    if (result == 0) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+                ).show()
+                bundleBusy = false
+            }
+        }
+        SpaceActionButton(
+            "Share OBJ zip",
+            Periwinkle, Ink, objReady && !bundleBusy, Modifier.weight(1f)
+        ) {
+            bundleBusy = true
+            scope.launch {
+                val zip = File(context.cacheDir, "space_obj_bundle.zip")
+                val ok = withContext(Dispatchers.IO) { MeshExporter.writeObjBundle(dir, zip) }
+                if (ok) MeshExporter.shareFile(context, zip, session.title)
+                else Toast.makeText(context, "Could not build the OBJ bundle", Toast.LENGTH_SHORT).show()
+                bundleBusy = false
+            }
+        }
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        SpaceActionButton("Save PLY", Amber, Ink, plyReady, Modifier.weight(1f)) {
+            exportFile(
+                { MeshExporter.exportFileToDownloads(context, ply, session.title) },
+                "Saved PLY to Downloads/Splatter3D",
+                "Failed to save PLY"
+            )
+        }
+        SpaceActionButton("Save plan SVG", Periwinkle, Ink, svgReady, Modifier.weight(1f)) {
+            exportFile(
+                { RoomPlanExporter.saveSvgToDownloads(context, svg, session.title, "space_plan") },
+                "Saved plan SVG to Downloads/Splatter3D",
+                "Failed to save plan SVG"
+            )
+        }
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        SpaceActionButton("Share plan SVG", Snow.copy(alpha = 0.10f), Snow, svgReady, Modifier.weight(1f)) {
+            RoomPlanExporter.shareSvg(context, svg, session.title, "space plan")
+        }
+        Spacer(Modifier.weight(1f))
+    }
+    if (!glbReady || !objReady || !svgReady) {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Some export formats are not available for this capture. The scan was saved without them.",
+            color = Fog,
+            fontSize = 10.sp,
+            lineHeight = 14.sp
+        )
     }
 }
 

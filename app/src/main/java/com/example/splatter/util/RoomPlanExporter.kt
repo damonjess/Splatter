@@ -17,11 +17,17 @@ import java.io.FileOutputStream
 object RoomPlanExporter {
     private const val TAG = "RoomPlanExporter"
 
-    fun saveSvgToDownloads(context: Context, svgFile: File, scanTitle: String): Boolean {
+    fun saveSvgToDownloads(
+        context: Context,
+        svgFile: File,
+        scanTitle: String,
+        fileNameSuffix: String = "room_plan"
+    ): Boolean {
         if (!svgFile.exists()) return false
         return try {
             val safeName = scanTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "room" }
-            val displayName = "${safeName}_room_plan.svg"
+            val safeSuffix = fileNameSuffix.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "room_plan" }
+            val displayName = "${safeName}_${safeSuffix}.svg"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
@@ -50,7 +56,12 @@ object RoomPlanExporter {
         }
     }
 
-    fun shareSvg(context: Context, svgFile: File, scanTitle: String) {
+    fun shareSvg(
+        context: Context,
+        svgFile: File,
+        scanTitle: String,
+        subjectSuffix: String = "room plan"
+    ) {
         if (!svgFile.exists()) {
             Toast.makeText(context, "Room plan file not found", Toast.LENGTH_SHORT).show()
             return
@@ -64,10 +75,10 @@ object RoomPlanExporter {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "image/svg+xml"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "$scanTitle room plan")
+                putExtra(Intent.EXTRA_SUBJECT, "$scanTitle $subjectSuffix")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, "Share room plan"))
+            context.startActivity(Intent.createChooser(intent, "Share $subjectSuffix"))
         } catch (e: Exception) {
             Log.e(TAG, "Could not share room plan: ${e.message}")
             Toast.makeText(context, "Could not share the room plan", Toast.LENGTH_SHORT).show()

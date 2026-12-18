@@ -2,6 +2,12 @@ package com.example.splatter.processor.space
 
 import com.example.splatter.model.SpaceScanType
 
+/** Shared Space budgets so fusion, atlas baking and the viewer agree. */
+object SpaceLimits {
+    const val MAX_TRIANGLES = 1_000_000
+    const val MAX_ATLAS_SIZE = 2048
+}
+
 /**
  * Tuning for one Space scan type. These limits keep a large multi-room capture
  * inside phone memory while single-room scans keep finer geometry.
@@ -64,7 +70,7 @@ object SpaceConfigs {
             captureIntervalMs = 160L,
             liveTrackIntervalMs = 220L,
             maxRooms = 8,
-            atlasMaxSize = 2048
+            atlasMaxSize = SpaceLimits.MAX_ATLAS_SIZE
         )
 
         SpaceScanType.ROOM -> SpaceConfig(
@@ -90,7 +96,7 @@ object SpaceConfigs {
             captureIntervalMs = 150L,
             liveTrackIntervalMs = 200L,
             maxRooms = 1,
-            atlasMaxSize = 2048
+            atlasMaxSize = SpaceLimits.MAX_ATLAS_SIZE
         )
 
         SpaceScanType.MULTI_ROOM -> SpaceConfig(
@@ -98,7 +104,7 @@ object SpaceConfigs {
             minDepthMeters = 0.30f,
             maxDepthMeters = 7.0f,
             voxelSizeMeters = 0.016f,
-            maxTriangles = 1_000_000,
+            maxTriangles = SpaceLimits.MAX_TRIANGLES,
             maxGeometryFrames = 900,
             maxColorViews = 440,
             keyframeTranslationM = 0.17f,
@@ -116,7 +122,7 @@ object SpaceConfigs {
             captureIntervalMs = 180L,
             liveTrackIntervalMs = 240L,
             maxRooms = 8,
-            atlasMaxSize = 2048
+            atlasMaxSize = SpaceLimits.MAX_ATLAS_SIZE
         )
 
         SpaceScanType.OUTDOOR -> SpaceConfig(
@@ -124,7 +130,7 @@ object SpaceConfigs {
             minDepthMeters = 0.40f,
             maxDepthMeters = 8.0f,
             voxelSizeMeters = 0.020f,
-            maxTriangles = 1_000_000,
+            maxTriangles = SpaceLimits.MAX_TRIANGLES,
             maxGeometryFrames = 820,
             maxColorViews = 400,
             keyframeTranslationM = 0.20f,
@@ -142,7 +148,7 @@ object SpaceConfigs {
             captureIntervalMs = 200L,
             liveTrackIntervalMs = 260L,
             maxRooms = 6,
-            atlasMaxSize = 2048
+            atlasMaxSize = SpaceLimits.MAX_ATLAS_SIZE
         )
     }
 }

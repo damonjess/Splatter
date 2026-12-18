@@ -147,6 +147,15 @@ class SpaceTextureAtlas private constructor(
         val atlasS = atlasSize
         val outPixels = pixels
         val outWritten = written
+        // Per-texel occlusion check against the frame's depth map. The view
+        // score already rejects occluded triangle centres; this also stops an
+        // occluder from bleeding colour onto the visible parts of a triangle.
+        val depthMap = meta.depthMm
+        val hasDepth = depthMap != null && meta.depthWidth > 0 && meta.depthHeight > 0
+        val depthW = meta.depthWidth
+        val depthH = meta.depthHeight
+        val depthScaleU = if (hasDepth) depthW.toFloat() / width else 0f
+        val depthScaleV = if (hasDepth) depthH.toFloat() / height else 0f
 
         fun projectToView(wx: Float, wy: Float, wz: Float): Long {
             val dx = wx - camX; val dy = wy - camY; val dz = wz - camZ
@@ -243,13 +252,26 @@ class SpaceTextureAtlas private constructor(
                             val u = (fx * vx / vz + cx).toInt()
                             val v = (fy * vy / vz + cy).toInt()
                             if (u in 0 until width && v in 0 until height) {
-                                val aIdx = iy * atlasS + ix
-                                outPixels[aIdx] = applyGain(pixelsIn[v * width + u])
-                                if (!outWritten[aIdx]) {
-                                    outWritten[aIdx] = true
-                                    paintedTexels++
+                                var occluded = false
+                                if (hasDepth && depthMap != null) {
+                                    val du = (u * depthScaleU).toInt().coerceIn(0, depthW - 1)
+                                    val dv = (v * depthScaleV).toInt().coerceIn(0, depthH - 1)
+                                    val dmm = depthMap[dv * depthW + du].toInt() and 0xFFFF
+                                    if (dmm > 0) {
+                                        val depthM = dmm / 1000f
+                                        val tol = max(0.08f, 0.06f * vz)
+                                        if (vz - depthM > tol) occluded = true
+                                    }
                                 }
-                                wroteAny = true
+                                if (!occluded) {
+                                    val aIdx = iy * atlasS + ix
+                                    outPixels[aIdx] = applyGain(pixelsIn[v * width + u])
+                                    if (!outWritten[aIdx]) {
+                                        outWritten[aIdx] = true
+                                        paintedTexels++
+                                    }
+                                    wroteAny = true
+                                }
                             }
                         }
                     }
@@ -359,7 +381,9 @@ class SpaceTextureAtlas private constructor(
         }
 
         val coverage = if (triangleCount > 0) paintedTriangles.toFloat() / triangleCount else 0f
-        val valid = paintedTexels > 0 && paintedTriangles >= max(1, (triangleCount * 0.35f).toInt())
+        // Keep at least half the mesh photo-textured; below that, the vertex
+        // colour baker gives a more even result than a mostly gray atlas.
+        val valid = paintedTexels > 0 && paintedTriangles >= max(1, (triangleCount * 0.50f).toInt())
         return TextureAtlasResult(
             width = S,
             height = S,
@@ -374,7 +398,7 @@ class SpaceTextureAtlas private constructor(
 
     companion object {
         private const val PAD = 3
-        private const val MAX_ATLAS_TRIANGLES = 1_000_000
+        private const val MAX_ATLAS_TRIANGLES = SpaceLimits.MAX_TRIANGLES
         private const val MAX_CHART_TRIS = 24_000
         private const val MAX_CHART_SPAN_M = 4.2f
         private const val CHART_NORMAL_DOT = 0.72f

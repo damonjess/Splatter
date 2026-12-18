@@ -98,6 +98,43 @@ class SpaceAtlasAndExportTest {
     }
 
     @Test
+    fun `per texel depth check blocks an occluder from painting a visible surface`() {
+        fun nonGray(pixels: IntArray): Int = pixels.count { it != 0xFF808080.toInt() }
+        val meshA = planeMesh()
+        val cleanBuilder = SpaceTextureAtlas.prepare(meshA, listOf(viewMeta(depthMm = 3000)), maxSize = 512)!!
+        cleanBuilder.rasterizeView(0, photoPixels(), 640, 480)
+        val clean = cleanBuilder.finish()
+        assertTrue(clean.valid)
+        val cleanCount = nonGray(clean.pixels)
+        assertTrue("clean atlas should be mostly painted: $cleanCount", cleanCount > 20_000)
+
+        // Left half of the photo has an occluder at 1 m; the wall is at 3 m.
+        val meshB = planeMesh()
+        val depth = ShortArray(160 * 120) { i ->
+            val du = i % 160
+            (if (du < 80) 1000 else 3000).toShort()
+        }
+        val meta = AtlasViewMeta(
+            pose = cameraPose(),
+            fx = 400f, fy = 400f, cx = 320f, cy = 240f,
+            imgWidth = 640, imgHeight = 480,
+            depthMm = depth, depthWidth = 160, depthHeight = 120,
+            gainR = 1f, gainG = 1f, gainB = 1f
+        )
+        val occBuilder = SpaceTextureAtlas.prepare(meshB, listOf(meta), maxSize = 512)
+        assertNotNull("the visible right half still lets the view be chosen", occBuilder)
+        occBuilder!!.rasterizeView(0, photoPixels(), 640, 480)
+        val occluded = occBuilder.finish()
+        assertTrue("each triangle has visible texels, so the result is still usable", occluded.valid)
+        val occludedCount = nonGray(occluded.pixels)
+        assertTrue(
+            "occluder-covered half must not be painted: clean=$cleanCount occluded=$occludedCount",
+            occludedCount < cleanCount * 0.80f
+        )
+        assertTrue("visible right half is still painted: $occludedCount", occludedCount > cleanCount * 0.20f)
+    }
+
+    @Test
     fun `clean view is chosen over an occluded view with the same pose`() {
         val mesh = planeMesh()
         val views = listOf(
@@ -171,6 +208,40 @@ class SpaceAtlasAndExportTest {
         assertEquals(0f, box[0], 1e-5f)
         assertEquals(1f, box[3], 1e-5f)
       }
+
+    @Test
+    fun `keepMainComponents drops floating islands relative to the whole mesh`() {
+        // Main floor: 10 x 10 quads = 200 triangles.
+        val positions = ArrayList<Float>()
+        val triangles = ArrayList<Int>()
+        for (z in 0..10) {
+            for (x in 0..10) {
+                positions.add(x * 0.2f); positions.add(0f); positions.add(z * 0.2f)
+            }
+        }
+        for (z in 0 until 10) {
+            for (x in 0 until 10) {
+                val a = z * 11 + x
+                val b = a + 1
+                val c = a + 11 + 1
+                val d = a + 11
+                triangles.add(a); triangles.add(b); triangles.add(c)
+                triangles.add(a); triangles.add(c); triangles.add(d)
+            }
+        }
+        // Floating 2-triangle island far from the main floor.
+        val base = positions.size / 3
+        positions.addAll(listOf(9f, 0f, 9f, 9f, 0f, 9.4f, 9.4f, 0f, 9.4f, 9.4f, 0f, 9f))
+        triangles.addAll(listOf(base, base + 1, base + 2, base, base + 2, base + 3))
+        val mesh = TriangleMesh(
+            positions.toFloatArray(), FloatArray((positions.size / 3) * 3) { 0.5f }, triangles.toIntArray()
+        )
+        val keptAll = SpaceMeshCleaner.clean(mesh, minComponentTriangles = 1)
+        assertEquals(202, keptAll.triangleCount)
+        val mainOnly = SpaceMeshCleaner.keepMainComponents(mesh, minTriangles = 80, minFraction = 0.01f)
+        assertEquals("floating island removed, main floor intact", 200, mainOnly.triangleCount)
+        assertTrue(mainOnly.boundingBox()[3] <= 2.01f)
+    }
 
     @Test
     fun `cleaning an empty mesh returns an empty mesh`() {

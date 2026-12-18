@@ -8,6 +8,7 @@ import android.opengl.Matrix
 import android.util.Log
 import com.example.splatter.model.SplatPoint
 import com.example.splatter.processor.mesh.TriangleMesh
+import com.example.splatter.processor.space.SpaceLimits
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -441,23 +442,7 @@ class GLMeshRenderer : GLSurfaceView.Renderer {
         cameraDistance = homeDistance * 0.85f
     }
 
-    /** Copies the last rendered camera matrices for ray picking. */
-    fun copyCameraSnapshot(viewOut: FloatArray, projOut: FloatArray): Boolean {
-        synchronized(cameraLock) {
-            if (!hasCameraSnapshot) return false
-            System.arraycopy(viewSnapshot, 0, viewOut, 0, 16)
-            System.arraycopy(projSnapshot, 0, projOut, 0, 16)
-            return true
-        }
-    }
-
-    fun copyCameraPosition(out: FloatArray) {
-        synchronized(cameraLock) {
-            System.arraycopy(camPosSnapshot, 0, out, 0, 3)
-        }
-    }
-
-    /** Copies view, projection and eye position from the same frame. */
+    /** Copies view, projection and eye position from the same frame for ray picking. */
     fun copyCamera(viewOut: FloatArray, projOut: FloatArray, posOut: FloatArray): Boolean {
         synchronized(cameraLock) {
             if (!hasCameraSnapshot) return false
@@ -754,7 +739,7 @@ class GLMeshRenderer : GLSurfaceView.Renderer {
         if (tris <= 0 || indexCount == 0) return
         if (uvs.size < tris * 6) return
         if (texturedSourceMesh === mesh && texturedSourceUvs === uvs && texturedVertexCount > 0) return
-        if (tris > 1_500_000) return
+        if (tris > SpaceLimits.MAX_TRIANGLES) return
         try {
             val corners = tris * 3
             val pos = ByteBuffer.allocateDirect(corners * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
