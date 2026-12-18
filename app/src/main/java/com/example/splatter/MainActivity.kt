@@ -76,6 +76,7 @@ import com.example.splatter.ui.space.SpaceLiveOverlayView
 import com.example.splatter.ui.theme.SplatterTheme
 import com.example.splatter.ui.screens.ProcessingScreen
 import com.example.splatter.ui.screens.ScanScreen
+import com.example.splatter.ui.screens.SpaceViewerScreen
 import com.example.splatter.ui.screens.ViewerScreen
 import com.example.splatter.util.CaptureContext
 import com.example.splatter.util.FrameSaver
@@ -109,6 +110,7 @@ enum class AppScreen {
     SCAN,
     PROCESSING,
     VIEWER,
+    SPACE_VIEWER,
     PANORAMA,
     ROOM_MAP
 }
@@ -668,7 +670,7 @@ class MainActivity : ComponentActivity() {
                         activeRoomPhotoTextured = false
                         processingIsSpace = false
                         scanPendingName = target
-                        currentScreen = AppScreen.VIEWER
+                        currentScreen = AppScreen.SPACE_VIEWER
                         refreshGallery()
                     }
                 }
@@ -1309,7 +1311,31 @@ class MainActivity : ComponentActivity() {
                             val roomHasFrames = selectedSession.getDatasetDir()
                                 .listFiles { _, name -> name.startsWith("rgb_") && name.endsWith(".jpg") }
                                 ?.isNotEmpty() == true
-                            if (roomPlanFile != null && roomPlanFile.exists() && !roomSceneReady && roomHasFrames) {
+                            if (selectedSession.scanMode == ScanMode.SPACE && meshFile != null && meshFile.exists()) {
+                                // Saved Space capture: reopen the textured model, plan,
+                                // stats and measurements without reconstructing again.
+                                activeSession = selectedSession
+                                activeRoomPlan = null
+                                processingIsPhotoMode = true
+                                currentScreen = AppScreen.PROCESSING
+                                processingStepText = "Loading Space..."
+                                processingPercent = 40
+                                processingPointCount = selectedSession.pointCount
+                                lifecycleScope.launch(Dispatchers.Default) {
+                                    val mesh = MeshExporter.loadMeshPly(meshFile)
+                                    runOnUiThread {
+                                        if (mesh != null) {
+                                            activeMesh = mesh
+                                            activeSplatPoints = emptyList()
+                                            currentScreen = AppScreen.SPACE_VIEWER
+                                        } else {
+                                            currentScreen = AppScreen.GALLERY
+                                            Toast.makeText(this@MainActivity, "Failed to load Space mesh", Toast.LENGTH_SHORT).show()
+                                        }
+                                        processingIsPhotoMode = false
+                                    }
+                                }
+                            } else if (roomPlanFile != null && roomPlanFile.exists() && !roomSceneReady && roomHasFrames) {
                                 // Older Room Maps stored only the white shell. Rebuild
                                 // once from the stored frames to add the room contents.
                                 processExistingSession(selectedSession)
@@ -1614,6 +1640,25 @@ class MainActivity : ComponentActivity() {
                     } else {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text("Error: Session not found")
+                        }
+                    }
+                }
+
+                AppScreen.SPACE_VIEWER -> {
+                    val sessionToView = activeSession
+                    val meshToView = activeMesh
+                    if (sessionToView != null && meshToView != null) {
+                        SpaceViewerScreen(
+                            session = sessionToView,
+                            mesh = meshToView,
+                            onBackClicked = {
+                                currentScreen = AppScreen.GALLERY
+                                refreshGallery()
+                            }
+                        )
+                    } else {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("Error: Space model not found")
                         }
                     }
                 }

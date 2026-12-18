@@ -96,7 +96,7 @@ object SpaceReconstructor {
         // a stale mesh, plan or metadata that looks like a fresh result.
         for (name in listOf(
             PLY_FILENAME, OBJ_FILENAME, GLB_FILENAME, MTL_FILENAME, TEXTURE_FILENAME,
-            SpaceLayout.FILENAME, SpaceLayout.SVG_FILENAME, SpaceMetadata.FILENAME
+            SpaceUvStore.FILENAME, SpaceLayout.FILENAME, SpaceLayout.SVG_FILENAME, SpaceMetadata.FILENAME
         )) {
             File(datasetDir, name).delete()
         }
@@ -286,6 +286,7 @@ object SpaceReconstructor {
                             atlasResult = result
                             meshBaked = true
                             File(datasetDir, TEXTURE_FILENAME).writeBytes(encoded)
+                            SpaceUvStore.save(datasetDir, result.cornerUvs)
                         } else {
                             Log.w(TAG, "Atlas JPEG encode failed; using vertex colours")
                         }
@@ -400,7 +401,10 @@ object SpaceReconstructor {
             }
         }
         if (!texturedObj) File(datasetDir, MTL_FILENAME).delete()
-        if (atlasResult == null) File(datasetDir, TEXTURE_FILENAME).delete()
+        if (atlasResult == null) {
+            File(datasetDir, TEXTURE_FILENAME).delete()
+            File(datasetDir, SpaceUvStore.FILENAME).delete()
+        }
 
         // ---- metadata ----
         val metadata = SpaceMetadata(

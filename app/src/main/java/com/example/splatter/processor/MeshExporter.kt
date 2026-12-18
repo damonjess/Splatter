@@ -17,6 +17,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Android-facing helpers for Photo Mesh files: export (PLY + OBJ), load,
@@ -71,6 +73,43 @@ object MeshExporter {
         }
     }
 
+    /**
+     * Packs the Space texture OBJ, its MTL and the atlas JPEG into one flat zip
+     * so `mtllib` / `map_Kd` keep working after the user extracts it.
+     */
+    suspend fun writeObjBundle(datasetDir: File, zipFile: File): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val names = ArrayList<String>()
+                names.add("model_mesh.obj")
+                if (File(datasetDir, "model_mesh.mtl").isFile && File(datasetDir, "model_mesh.obj").isFile) {
+                    val objText = File(datasetDir, "model_mesh.obj").readText()
+                    if (objText.lineSequence().any { it.trim().startsWith("mtllib ") }) {
+                        names.add("model_mesh.mtl")
+                    }
+                }
+                if (File(datasetDir, "space_texture.jpg").isFile) names.add("space_texture.jpg")
+                if (!File(datasetDir, names[0]).isFile) return@withContext false
+                zipFile.parentFile?.mkdirs()
+                var wrote = 0
+                ZipOutputStream(FileOutputStream(zipFile)).use { zip ->
+                    for (name in names) {
+                        val src = File(datasetDir, name)
+                        if (!src.isFile) continue
+                        zip.putNextEntry(ZipEntry(name))
+                        FileInputStream(src).use { input -> input.copyTo(zip) }
+                        zip.closeEntry()
+                        wrote++
+                    }
+                }
+                wrote > 0 && zipFile.length() > 0L
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed building OBJ bundle: ${e.message}")
+                if (zipFile.exists()) zipFile.delete()
+                false
+            }
+        }
+
     fun exportFileToDownloads(context: Context, file: File, scanTitle: String): Boolean {
         if (!file.exists()) return false
         return try {
@@ -115,6 +154,8 @@ object MeshExporter {
             val mime = when (file.extension.lowercase()) {
                 "glb" -> "model/gltf-binary"
                 "obj" -> "model/obj"
+                "zip" -> "application/zip"
+                "svg" -> "image/svg+xml"
                 else -> "application/octet-stream"
             }
             val shareIntent = Intent(Intent.ACTION_SEND).apply {

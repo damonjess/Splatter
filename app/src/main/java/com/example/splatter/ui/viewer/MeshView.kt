@@ -32,6 +32,13 @@ class MeshView @JvmOverloads constructor(
 
     val renderer = GLMeshRenderer()
 
+    // ---- Space viewer hooks ----
+    /** When true, single taps are sent to [onPickRequest] instead of orbiting/double-tap reset. */
+    @Volatile
+    var measureMode = false
+    /** Called on the UI thread with viewport pixel coordinates for a single tap. */
+    var onPickRequest: ((Float, Float) -> Unit)? = null
+
     // ---- turntable ----
     private var autoRotate = false
     private val turntableTicker = object : Runnable {
@@ -125,6 +132,81 @@ class MeshView @JvmOverloads constructor(
             requestRender()
         }
     }
+
+    /** 0 = photo / vertex colour, 1 = clay, 2 = wireframe. */
+    fun setRenderStyle(style: Int) {
+        queueEvent {
+            renderer.applyRenderStyle(style)
+            requestRender()
+        }
+    }
+
+    fun setPhotoTexture(bitmap: android.graphics.Bitmap, cornerUvs: FloatArray) {
+        queueEvent {
+            renderer.setPhotoTexture(bitmap, cornerUvs)
+            requestRender()
+        }
+    }
+
+    fun clearPhotoTexture() {
+        queueEvent {
+            renderer.clearPhotoTexture()
+            requestRender()
+        }
+    }
+
+    fun setCeilingCutaway(enabled: Boolean, cutY: Float) {
+        queueEvent {
+            renderer.setCeilingCutaway(enabled, cutY)
+            requestRender()
+        }
+    }
+
+    fun setMeasureOverlay(points: List<FloatArray>) {
+        val copy = points.map { it.copyOf() }
+        queueEvent {
+            renderer.setMeasureOverlay(copy)
+            requestRender()
+        }
+    }
+
+    fun setWalkMode(enabled: Boolean, x: Float, y: Float, z: Float, yawDeg: Float = 0f) {
+        if (enabled) stopMotion()
+        queueEvent {
+            renderer.setWalkthrough(enabled, x, y, z, yawDeg)
+            requestRender()
+        }
+    }
+
+    /** Moves the first-person camera in its horizontal plane. */
+    fun moveWalk(forward: Float, strafe: Float, distance: Float = 0.4f) {
+        renderer.moveWalk(forward, strafe, distance)
+        requestRender()
+    }
+
+    fun presetTopDown() {
+        stopMotion()
+        queueEvent {
+            renderer.presetTopDown()
+            requestRender()
+        }
+    }
+
+    fun presetFloorLevel() {
+        stopMotion()
+        queueEvent {
+            renderer.presetFloorLevel()
+            requestRender()
+        }
+    }
+
+    fun copyCameraSnapshot(viewOut: FloatArray, projOut: FloatArray): Boolean =
+        renderer.copyCameraSnapshot(viewOut, projOut)
+
+    fun copyCameraPosition(out: FloatArray) = renderer.copyCameraPosition(out)
+
+    fun copyCamera(viewOut: FloatArray, projOut: FloatArray, posOut: FloatArray): Boolean =
+        renderer.copyCamera(viewOut, projOut, posOut)
 
     /** Turntable spin. Any touch pauses it; toggle again to resume. */
     fun setAutoRotate(enabled: Boolean) {
@@ -257,8 +339,12 @@ class MeshView @JvmOverloads constructor(
                         } else {
                             val dx = x - lastX
                             val dy = y - lastY
-                            renderer.yawDegrees = (renderer.yawDegrees - dx * 0.3f) % 360f
-                            renderer.pitchDegrees = (renderer.pitchDegrees + dy * 0.3f).coerceIn(-85f, 85f)
+                            if (renderer.walkMode) {
+                                renderer.rotateWalk(dx * 0.18f, dy * 0.18f)
+                            } else {
+                                renderer.yawDegrees = (renderer.yawDegrees - dx * 0.3f) % 360f
+                                renderer.pitchDegrees = (renderer.pitchDegrees + dy * 0.3f).coerceIn(-85f, 85f)
+                            }
                             lastX = x
                             lastY = y
                             requestRender()
@@ -296,17 +382,21 @@ class MeshView @JvmOverloads constructor(
                 val moved = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
                 val wasTap = duration < 350 && moved < dp(16f)
                 if (wasTap) {
-                    val now = event.eventTime
-                    val tapDist = hypot((event.x - lastTapX).toDouble(), (event.y - lastTapY).toDouble())
-                    if (now - lastTapTime < 300 && tapDist < dp(48f)) {
-                        lastTapTime = 0L
-                        resetCamera()
-                    } else {
-                        lastTapTime = now
-                        lastTapX = event.x
-                        lastTapY = event.y
+                    if (measureMode) {
+                        onPickRequest?.invoke(event.x, event.y)
+                    } else if (!renderer.walkMode) {
+                        val now = event.eventTime
+                        val tapDist = hypot((event.x - lastTapX).toDouble(), (event.y - lastTapY).toDouble())
+                        if (now - lastTapTime < 300 && tapDist < dp(48f)) {
+                            lastTapTime = 0L
+                            resetCamera()
+                        } else {
+                            lastTapTime = now
+                            lastTapX = event.x
+                            lastTapY = event.y
+                        }
                     }
-                } else if (!usedMultiTouch && velocityTracker != null && event.pointerCount == 1) {
+                } else if (!usedMultiTouch && !renderer.walkMode && velocityTracker != null && event.pointerCount == 1) {
                     velocityTracker?.addMovement(event)
                     velocityTracker?.computeCurrentVelocity(1000)
                     val vx = velocityTracker?.xVelocity ?: 0f
