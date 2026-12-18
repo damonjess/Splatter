@@ -26,6 +26,8 @@ object ImportPlanner {
     const val MAX_PHOTOS = 60
     const val MAX_VIDEO_FRAMES = 60
     const val MIN_FRAMES_FOR_SFM = 6
+    /** Polycam Space manual-capture minimum: 20 overlapping photos of one room. */
+    const val SPACE_MIN_PHOTOS = 20
     /** Longest edge of stored import frames (enough texture for colours, bounded memory). */
     const val TARGET_IMAGE_MAX_DIM = 1600
     /** Typical phone main-camera 35mm-equivalent focal length when EXIF is missing. */

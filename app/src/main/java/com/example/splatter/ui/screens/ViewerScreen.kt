@@ -81,11 +81,16 @@ private val BackgroundNames = listOf("Studio", "Grey", "Light")
 private data class ModelStats(
     val sizeLine: String,
     val countLine: String,
-    val fileLines: List<String>
+    val fileLines: List<String>,
+    /** Gallery imports (Space, Video) have no depth data, so scale is estimated. */
+    val estimatedScale: Boolean = false
 )
 
-/** Bounding-box dimensions of a mesh, in metres, as "W × H × D". */
-private fun meshSizeLine(mesh: TriangleMesh): String {
+/**
+ * Bounding-box dimensions of a mesh. Metric captures show "W × H × D" in
+ * metres; estimated-scale imports show ratios with the longest side as 1.00.
+ */
+private fun meshSizeLine(mesh: TriangleMesh, relative: Boolean = false): String {
     var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE; var minZ = Float.MAX_VALUE
     var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
     var i = 0
@@ -96,10 +101,17 @@ private fun meshSizeLine(mesh: TriangleMesh): String {
         if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
         i += 3
     }
+    val sizeX = maxX - minX
+    val sizeY = maxY - minY
+    val sizeZ = maxZ - minZ
+    if (relative) {
+        val longest = maxOf(sizeX, sizeY, sizeZ).coerceAtLeast(1e-4f)
+        return "%.2f × %.2f × %.2f".format(sizeX / longest, sizeY / longest, sizeZ / longest)
+    }
     return "%s × %s × %s".format(
-        formatLength(maxX - minX),
-        formatLength(maxY - minY),
-        formatLength(maxZ - minZ)
+        formatLength(sizeX),
+        formatLength(sizeY),
+        formatLength(sizeZ)
     )
 }
 
@@ -120,7 +132,7 @@ private fun pointsSizeLine(points: List<SplatPoint>): String {
     )
 }
 
-/** Real-world scale (ARCore poses and the SfM gauge are both metric). */
+/** Real-world scale for metric captures (AR depth and live Photo SfM). */
 private fun formatLength(meters: Float): String =
     if (meters < 1f) "%.1f cm".format(meters * 100f) else "%.2f m".format(meters)
 
@@ -132,17 +144,22 @@ private fun fileLine(datasetDirPath: String, name: String): String? {
     return "$name  ·  $size"
 }
 
-private fun meshStats(session: ScanSession, mesh: TriangleMesh): ModelStats = ModelStats(
-    sizeLine = meshSizeLine(mesh),
-    countLine = "%,d triangles · %,d vertices · %d frames".format(
-        mesh.triangleCount, mesh.vertexCount, session.frameCount
-    ),
-    fileLines = listOfNotNull(
-        fileLine(session.datasetDirPath, MeshExporter.MESH_GLB_FILENAME),
-        fileLine(session.datasetDirPath, MeshExporter.MESH_PLY_FILENAME),
-        fileLine(session.datasetDirPath, MeshExporter.MESH_OBJ_FILENAME)
+private fun meshStats(session: ScanSession, mesh: TriangleMesh): ModelStats {
+    val estimatedScale = session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO
+    return ModelStats(
+        sizeLine = meshSizeLine(mesh, relative = estimatedScale),
+        countLine = "%,d triangles · %,d vertices · %d %s".format(
+            mesh.triangleCount, mesh.vertexCount, session.frameCount,
+            if (session.scanMode == ScanMode.PHOTOS) "photos" else "frames"
+        ),
+        fileLines = listOfNotNull(
+            fileLine(session.datasetDirPath, MeshExporter.MESH_GLB_FILENAME),
+            fileLine(session.datasetDirPath, MeshExporter.MESH_PLY_FILENAME),
+            fileLine(session.datasetDirPath, MeshExporter.MESH_OBJ_FILENAME)
+        ),
+        estimatedScale = estimatedScale
     )
-)
+}
 
 private fun splatStats(session: ScanSession, points: List<SplatPoint>): ModelStats = ModelStats(
     sizeLine = pointsSizeLine(points),
@@ -166,7 +183,7 @@ private fun ScanStatsCard(
     ) {
         Column(Modifier.padding(14.dp)) {
             Text(
-                "MEASUREMENTS",
+                if (stats.estimatedScale) "ESTIMATED SIZE" else "MEASUREMENTS",
                 color = Fog,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -175,7 +192,11 @@ private fun ScanStatsCard(
             Spacer(Modifier.height(6.dp))
             Text(stats.sizeLine, color = Snow, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(2.dp))
-            Text("bounding box", color = Mist, fontSize = 10.sp)
+            Text(
+                if (stats.estimatedScale) "relative to longest side · no depth data" else "bounding box",
+                color = Mist,
+                fontSize = 10.sp
+            )
             Spacer(Modifier.height(10.dp))
             Text(stats.countLine, color = Fog, fontSize = 11.sp)
             Text(session.scanMode.displayName + " mode", color = Fog, fontSize = 11.sp)
@@ -333,6 +354,7 @@ fun MeshViewerScreen(
                 MeshView(ctx).also { view ->
                     meshViewRef = view
                     view.setWireframe(wireframe)
+                    if (session.scanMode == ScanMode.PHOTOS) view.setDollhouseFraming()
                     view.setMesh(mesh)
                 }
             },
@@ -371,7 +393,7 @@ fun MeshViewerScreen(
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
                 Text(
-                    "MESH VIEWER",
+                    if (session.scanMode == ScanMode.PHOTOS) "SPACE VIEWER" else "MESH VIEWER",
                     color = Fog,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,

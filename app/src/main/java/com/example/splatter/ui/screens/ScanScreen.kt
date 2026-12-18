@@ -540,7 +540,7 @@ private fun shortName(mode: ScanMode): String = when (mode) {
     ScanMode.ROOM -> "Room Map"
     ScanMode.PHOTO -> "Photo Mesh"
     ScanMode.PHOTO_SFM -> "Photo SfM"
-    ScanMode.PHOTOS -> "Photos → 3D"
+    ScanMode.PHOTOS -> "Space"
     ScanMode.VIDEO -> "Video → 3D"
     ScanMode.PANORAMA -> "360 Photo"
 }
@@ -550,7 +550,7 @@ private fun modeHint(mode: ScanMode): String = when (mode) {
     ScanMode.ROOM -> "photo room + dots"
     ScanMode.PHOTO -> "textured mesh"
     ScanMode.PHOTO_SFM -> "depth-free mesh"
-    ScanMode.PHOTOS -> "from gallery"
+    ScanMode.PHOTOS -> "room from photos"
     ScanMode.VIDEO -> "from a clip"
     ScanMode.PANORAMA -> "one spot · 360°"
 }

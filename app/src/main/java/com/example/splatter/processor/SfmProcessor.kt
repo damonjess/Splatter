@@ -56,6 +56,9 @@ object SfmProcessor {
     /** Max reference frames for dense plane-sweep stereo. */
     private const val MAX_DENSE_FRAMES = 14
 
+    /** Space scans cover a whole room, so sweep more reference views. */
+    private const val SPACE_DENSE_FRAMES = 20
+
     /** Max support (comparison) views per dense sweep. */
     private const val MAX_SUPPORT_VIEWS = 5
 
@@ -67,6 +70,8 @@ object SfmProcessor {
         scanMode: ScanMode,
         onProgress: (FrameProcessor.ProcessingProgress) -> Unit
     ): TriangleMesh? = withContext(Dispatchers.IO) {
+        val spaceMode = scanMode == ScanMode.PHOTOS
+        val modeLabel = if (spaceMode) "Space" else "Photo SfM"
         onProgress(FrameProcessor.ProcessingProgress("Scanning captured frames...", 4, 0))
 
         if (!datasetDir.exists() || !datasetDir.isDirectory) {
@@ -161,7 +166,7 @@ object SfmProcessor {
             onProgress = { step, pct ->
                 onProgress(
                     FrameProcessor.ProcessingProgress(
-                        "Photo SfM: $step",
+                        "$modeLabel: $step",
                         14 + pct * 36 / 100,
                         0
                     )
@@ -169,7 +174,7 @@ object SfmProcessor {
             }
         )
         val sfm = reconstructor.reconstruct(sfmFrames)
-            ?: runRelaxedSfm(sfmFrames, onProgress)
+            ?: runRelaxedSfm(sfmFrames, onProgress, modeLabel)
 
         val solved = resolvePoses(sfmFrames, sfm)
         val poses = solved.poses
@@ -199,9 +204,11 @@ object SfmProcessor {
             maxCost = 0.52f
         )
 
-        // Reference frames: spread over the registered set
+        // Reference frames: spread over the registered set. Space scans cover
+        // a whole room, so sweep more reference views than an object scan.
+        val maxDenseFrames = if (spaceMode) SPACE_DENSE_FRAMES else MAX_DENSE_FRAMES
         val denseRefs: List<Int> = registered.let { all ->
-            if (all.size <= MAX_DENSE_FRAMES) all else evenlySampleIndices(all, MAX_DENSE_FRAMES)
+            if (all.size <= maxDenseFrames) all else evenlySampleIndices(all, maxDenseFrames)
         }
 
         val fuser = DepthMeshFuser(
@@ -310,23 +317,24 @@ object SfmProcessor {
         }
         if (sweepValid == 0) {
             Log.w(TAG, "All dense sweeps failed — SfM poses likely inconsistent")
-            return@withContext finishSparse(sfm, sfmFrames.size, registered.size, solved, imported, onProgress)
+            return@withContext finishSparse(sfm, sfmFrames.size, registered.size, solved, imported, onProgress, spaceMode)
         }
 
         val mesh = fuser.buildMesh()
         if (mesh.triangleCount == 0) {
             Log.w(TAG, "Fused mesh came out empty")
-            return@withContext finishSparse(sfm, sfmFrames.size, registered.size, solved, imported, onProgress)
+            return@withContext finishSparse(sfm, sfmFrames.size, registered.size, solved, imported, onProgress, spaceMode)
         }
 
         onProgress(FrameProcessor.ProcessingProgress("Smoothing mesh topology...", 88, mesh.vertexCount))
-        mesh.laplacianSmooth(iterations = 3, alpha = 0.4f)
+        // Space mode keeps more captured detail: less smoothing, like Room Map.
+        mesh.laplacianSmooth(iterations = if (spaceMode) 1 else 3, alpha = 0.4f)
 
         onProgress(FrameProcessor.ProcessingProgress("Computing vertex normals...", 90, mesh.vertexCount))
         mesh.computeNormals()
 
         // ---- 6. Bake photo colors from the SfM-posed views ----
-        val baker = MeshColorBaker(mesh)
+        val baker = MeshColorBaker(mesh, sharpColors = spaceMode)
         val colorViews = registered.toIntArray()
         for ((n, i) in colorViews.withIndex()) {
             val f = sfmFrames[i]
@@ -354,10 +362,11 @@ object SfmProcessor {
 
         onProgress(
             FrameProcessor.ProcessingProgress(
-                "Photo SfM mesh ready — ${mesh.triangleCount} triangles",
+                if (spaceMode) "Photo-textured 3D space ready — ${mesh.triangleCount} triangles"
+                else "Photo SfM mesh ready — ${mesh.triangleCount} triangles",
                 99,
                 mesh.vertexCount,
-                note = noteFor(solved, registered.size, sfmFrames.size, mesh.triangleCount, imported)
+                note = noteFor(solved, registered.size, sfmFrames.size, mesh.triangleCount, imported, spaceMode)
             )
         )
         mesh
@@ -374,18 +383,21 @@ object SfmProcessor {
         registeredCount: Int,
         solved: SolvedPoses,
         imported: Boolean,
-        onProgress: (FrameProcessor.ProcessingProgress) -> Unit
+        onProgress: (FrameProcessor.ProcessingProgress) -> Unit,
+        spaceMode: Boolean = false
     ): TriangleMesh? {
         if (sfm == null || solved.source != "photo SfM" || sfm.mesh.vertexCount == 0) return null
         val mesh = sfm.mesh
         mesh.computeNormals()
         val scaleInfo = if (imported) "scale estimated — imported media has no depth data" else "metric"
+        val source = if (spaceMode) "Space" else "Photo SfM"
+        val frameWord = if (spaceMode) "photos" else "frames"
         onProgress(
             FrameProcessor.ProcessingProgress(
-                "Photo SfM solved ${registeredCount} views — showing ${mesh.vertexCount} sparse 3D points",
+                "$source solved $registeredCount of $totalFrames $frameWord — showing ${mesh.vertexCount} sparse 3D points",
                 99,
                 mesh.vertexCount,
-                note = "Photo SfM solved $registeredCount of $totalFrames frames but dense meshing was empty — " +
+                note = "$source solved $registeredCount of $totalFrames $frameWord but dense meshing was empty — " +
                     "showing ${mesh.vertexCount} sparse 3D points ($scaleInfo)"
             )
         )
@@ -443,16 +455,25 @@ object SfmProcessor {
         registeredCount: Int,
         totalFrames: Int,
         triangleCount: Int,
-        imported: Boolean
-    ): String = if (solved.source == "photo SfM") {
-        val base = "Photo SfM reconstructed %d of %d %s into %,d triangles".format(
-            registeredCount, totalFrames, if (imported) "frames" else "keyframes", triangleCount
-        )
-        if (imported) "$base · scale estimated (no depth data)" else base
-    } else {
-        "Photo SfM couldn't solve the camera path — rebuilt from AR tracking over %d frames (%,d triangles)".format(
-            registeredCount, triangleCount
-        )
+        imported: Boolean,
+        spaceMode: Boolean = false
+    ): String {
+        val label = if (spaceMode) "Space" else "Photo SfM"
+        if (solved.source != "photo SfM") {
+            return "$label couldn't solve the camera path — rebuilt from AR tracking over %d frames (%,d triangles)".format(
+                registeredCount, triangleCount
+            )
+        }
+        val base = if (spaceMode) {
+            "Space reconstructed %d of %d photos into %,d triangles".format(
+                registeredCount, totalFrames, triangleCount
+            )
+        } else {
+            "Photo SfM reconstructed %d of %d %s into %,d triangles".format(
+                registeredCount, totalFrames, if (imported) "frames" else "keyframes", triangleCount
+            )
+        }
+        return if (imported) "$base · scale estimated (no depth data)" else base
     }
 
     /** A partial SfM solution is only preferred when it covers enough keyframes. */
@@ -466,9 +487,10 @@ object SfmProcessor {
      */
     private fun runRelaxedSfm(
         frames: List<SfmFrame>,
-        onProgress: (FrameProcessor.ProcessingProgress) -> Unit
+        onProgress: (FrameProcessor.ProcessingProgress) -> Unit,
+        modeLabel: String = "Photo SfM"
     ): SfmResult? {
-        onProgress(FrameProcessor.ProcessingProgress("Photo SfM: retrying with looser matching...", 48, 0))
+        onProgress(FrameProcessor.ProcessingProgress("$modeLabel: retrying with looser matching...", 48, 0))
         return SfmReconstructor(
             maxFeatures = 1600,
             matchRadius = 240f,
@@ -477,7 +499,7 @@ object SfmProcessor {
             onProgress = { step, pct ->
                 onProgress(
                     FrameProcessor.ProcessingProgress(
-                        "Photo SfM (retry): $step",
+                        "$modeLabel (retry): $step",
                         14 + pct * 36 / 100,
                         0
                     )
@@ -515,7 +537,7 @@ object SfmProcessor {
         }
         if (out.isNotEmpty()) return out
 
-        // No pose files: a Photos → 3D / Video → 3D import dataset.
+        // No pose files: a Space (photos) / Video → 3D import dataset.
         val rgbFiles = datasetDir
             .listFiles { _, name -> name.startsWith("rgb_") && name.endsWith(".jpg") }
             ?.sortedBy { it.name.removePrefix("rgb_").removeSuffix(".jpg").toLongOrNull() ?: 0L }

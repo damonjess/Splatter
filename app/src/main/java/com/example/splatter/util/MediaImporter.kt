@@ -19,10 +19,11 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Android half of "Photos → 3D" and "Video → 3D": turns picked images / a
- * picked video into the same `rgb_<timestamp>.jpg` + `intrinsics_<timestamp>.txt`
- * dataset the rest of the app already processes. The SfM stage never needs to
- * know the frames came from the gallery instead of the camera.
+ * Android half of Space (photos of a room) and "Video → 3D": turns picked
+ * images / a picked video into the same `rgb_<timestamp>.jpg` +
+ * `intrinsics_<timestamp>.txt` dataset the rest of the app already processes.
+ * The SfM stage never needs to know the frames came from the gallery instead
+ * of the camera.
  */
 object MediaImporter {
     private const val TAG = "MediaImporter"

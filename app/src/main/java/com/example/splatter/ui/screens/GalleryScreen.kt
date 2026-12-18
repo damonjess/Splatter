@@ -100,6 +100,7 @@ fun GalleryScreen(
 ) {
     var sessionBeingRenamed by remember { mutableStateOf<ScanSession?>(null) }
     var showAdbDialog by remember { mutableStateOf(false) }
+    var showSpaceInfo by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var sortOrder by remember { mutableStateOf(SortOrder.NEWEST) }
     var favoritesOnly by remember { mutableStateOf(false) }
@@ -167,7 +168,7 @@ fun GalleryScreen(
             // ---- Quick actions: create or import a 3D capture ----
             QuickActions(
                 onStartMode = onStartMode,
-                onImportPhotos = onImportPhotos,
+                onImportPhotos = { showSpaceInfo = true },
                 onImportVideo = onImportVideo
             )
 
@@ -261,6 +262,42 @@ fun GalleryScreen(
             )
         }
 
+        if (showSpaceInfo) {
+            AlertDialog(
+                onDismissRequest = { showSpaceInfo = false },
+                containerColor = InkElevated,
+                title = { Text("Space from photos", color = Snow, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column {
+                        Text(
+                            "Turn photos of one room into a photo-textured 3D space. All processing stays on this phone.",
+                            color = Fog,
+                            fontSize = 13.sp
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text("• Pick 20–60 sharp photos in the order you took them.", color = Snow, fontSize = 12.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Text("• Walk slowly along each wall with about 70% overlap between photos.", color = Snow, fontSize = 12.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Text("• Cover the room from floor to ceiling. Open doors first.", color = Snow, fontSize = 12.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Text("• Use even light. Avoid mirrors, windows and dark corners.", color = Snow, fontSize = 12.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Text("• Scale is estimated because photos have no depth. Use live Room Map for a measured floor plan.", color = Snow, fontSize = 12.sp)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showSpaceInfo = false
+                        onImportPhotos()
+                    }) { Text("Choose photos", color = Mint, fontWeight = FontWeight.Bold) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showSpaceInfo = false }) { Text("Cancel", color = Fog) }
+                }
+            )
+        }
+
         if (showAdbDialog) {
             TransferDialog(onDismiss = { showAdbDialog = false })
         }
@@ -281,7 +318,7 @@ private fun QuickActions(
     ) {
         QuickActionTile("📦", "Object\nscan", Mint, OnMint) { onStartMode(ScanMode.OBJECT) }
         QuickActionTile("🏠", "Map a\nroom", Periwinkle, Ink) { onStartMode(ScanMode.ROOM) }
-        QuickActionTile("🖼", "Photos\n→ 3D", Snow, Ink, onClick = onImportPhotos)
+        QuickActionTile("🖼", "Space\nfrom photos", Snow, Ink, onClick = onImportPhotos)
         QuickActionTile("🎬", "Video\n→ 3D", Snow, Ink, onClick = onImportVideo)
         QuickActionTile("🌐", "360\nphoto", Amber, Ink) { onStartMode(ScanMode.PANORAMA) }
     }
@@ -495,6 +532,7 @@ private fun ScanGridCard(
                                     when {
                                         isRoomMap -> "Open room map"
                                         panoramaFile != null -> "Open in 360°"
+                                        session.scanMode == ScanMode.PHOTOS -> "Open 3D space"
                                         else -> "Open in 360°"
                                     },
                                     color = Snow
@@ -607,8 +645,10 @@ private fun ScanGridCard(
                     text = when {
                         isRoomMap -> "Room map · %d frames".format(session.frameCount)
                         panoramaFile != null -> "equirect 360° · %d frames".format(session.frameCount)
+                        session.scanMode == ScanMode.PHOTOS ->
+                            "3D space · %,d verts · %d photos".format(session.pointCount, session.frameCount)
                         isMesh -> "%,d verts · %d frames".format(session.pointCount, session.frameCount)
-                        session.scanMode == ScanMode.PHOTOS || session.scanMode == ScanMode.VIDEO ->
+                        session.scanMode == ScanMode.VIDEO ->
                             "%,d points · %d source frames".format(session.pointCount, session.frameCount)
                         else -> "%,d points · %d frames".format(session.pointCount, session.frameCount)
                     },
@@ -644,6 +684,7 @@ private fun ScanGridCard(
                         when {
                             isRoomMap -> "🗺 Open map"
                             panoramaFile != null -> "🌐 Open 360°"
+                            session.scanMode == ScanMode.PHOTOS -> "Open 3D space"
                             hasModel -> "View 360°"
                             else -> "⚡ Process"
                         },
@@ -662,7 +703,7 @@ private fun modeLabel(mode: ScanMode, isRoomMap: Boolean = false): String = when
     ScanMode.ROOM -> if (isRoomMap) "🗺 Room Map" else "🏠 Room"
     ScanMode.PHOTO -> "📷 Photo Mesh"
     ScanMode.PHOTO_SFM -> "🔭 Photo SfM"
-    ScanMode.PHOTOS -> "🖼 Photos → 3D"
+    ScanMode.PHOTOS -> "🖼 Space"
     ScanMode.VIDEO -> "🎬 Video → 3D"
     ScanMode.PANORAMA -> "🌐 360 Photo"
 }

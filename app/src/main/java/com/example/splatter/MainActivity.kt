@@ -566,7 +566,7 @@ class MainActivity : ComponentActivity() {
             }
 
             /**
-             * Shared Photo SfM path for AR-captured Photo SfM, imported photos
+             * Shared SfM path for AR-captured Photo SfM, Space photo imports
              * and imported video. Imported datasets have no AR poses, so SfM
              * must solve the camera path itself (or fail with a useful note).
              */
@@ -585,7 +585,11 @@ class MainActivity : ComponentActivity() {
                     )
                     if (mesh == null) {
                         val reason = if (imported) {
-                            "Could not solve these frames — use 8+ sharp, overlapping photos taken from different angles."
+                            if (target.scanMode == ScanMode.PHOTOS) {
+                                "Could not build this space — pick ${ImportPlanner.SPACE_MIN_PHOTOS}+ sharp photos of one room with about 70% overlap."
+                            } else {
+                                "Could not solve these frames — use 8+ sharp, overlapping photos taken from different angles."
+                            }
                         } else {
                             "Photo geometry couldn't be solved — showing the raw point cloud instead"
                         }
@@ -612,10 +616,14 @@ class MainActivity : ComponentActivity() {
                     }
                     target.meshFilePath = meshPlyFile?.absolutePath
                     target.pointCount = mesh.vertexCount
-                    val fallbackNote = if (mesh.triangleCount == 0) {
-                        "Photo SfM built ${mesh.vertexCount} sparse 3D points from ${target.frameCount} frames"
-                    } else {
-                        "Mesh built from ${target.frameCount} captured frames"
+                    val fallbackNote = when {
+                        mesh.triangleCount == 0 && target.scanMode == ScanMode.PHOTOS ->
+                            "Space built ${mesh.vertexCount} sparse 3D points from ${target.frameCount} photos"
+                        mesh.triangleCount == 0 ->
+                            "Photo SfM built ${mesh.vertexCount} sparse 3D points from ${target.frameCount} frames"
+                        target.scanMode == ScanMode.PHOTOS ->
+                            "3D space built from ${target.frameCount} photos"
+                        else -> "Mesh built from ${target.frameCount} captured frames"
                     }
                     persistNote(target, fallbackNote)
 
@@ -634,12 +642,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            /** Polycam-style import: gallery photos -> SfM -> textured 3D model. */
+            /** Polycam Space-style import: room photos -> SfM -> photo-textured 3D space. */
             fun startPhotoImport(uris: List<Uri>) {
-                if (uris.size < ImportPlanner.MIN_FRAMES_FOR_SFM) {
+                if (uris.size < ImportPlanner.SPACE_MIN_PHOTOS) {
                     Toast.makeText(
                         this@MainActivity,
-                        "Pick at least ${ImportPlanner.MIN_FRAMES_FOR_SFM} photos of the same object from different angles",
+                        "Space needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} photos of one room — pick 20–60 sharp photos with about 70% overlap",
                         Toast.LENGTH_LONG
                     ).show()
                     return
@@ -660,7 +668,7 @@ class MainActivity : ComponentActivity() {
                 processingPointCount = 0
 
                 lifecycleScope.launch {
-                    val session = repository.createNewScanSession(ScanMode.PHOTOS, "Photos ·")
+                    val session = repository.createNewScanSession(ScanMode.PHOTOS, "Space ·")
                     activeSession = session
                     val summary = MediaImporter.importPhotos(
                         context = applicationContext,
@@ -673,8 +681,8 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     )
-                    if (summary.frameCount < ImportPlanner.MIN_FRAMES_FOR_SFM) {
-                        val reason = "Only ${summary.frameCount} usable photos were found — pick at least ${ImportPlanner.MIN_FRAMES_FOR_SFM} sharp photos"
+                    if (summary.frameCount < ImportPlanner.SPACE_MIN_PHOTOS) {
+                        val reason = "Only ${summary.frameCount} usable photos were found — Space needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} sharp photos of one room"
                         repository.setProcessingNote(session, reason)
                         if (summary.frameCount == 0) repository.deleteScanSession(session)
                         currentScreen = AppScreen.GALLERY
@@ -928,6 +936,14 @@ class MainActivity : ComponentActivity() {
                 val rgbCount = datasetDir.listFiles { _, name -> name.startsWith("rgb_") && name.endsWith(".jpg") }?.size ?: 0
                 if (rgbCount == 0) {
                     Toast.makeText(this@MainActivity, "No captured frame data found for this scan", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                if (session.scanMode == ScanMode.PHOTOS && rgbCount < ImportPlanner.SPACE_MIN_PHOTOS) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Space needs at least ${ImportPlanner.SPACE_MIN_PHOTOS} overlapping photos — this scan has $rgbCount",
+                        Toast.LENGTH_LONG
+                    ).show()
                     return
                 }
 
@@ -1377,7 +1393,7 @@ class MainActivity : ComponentActivity() {
                         trainingLoss = trainingLoss,
                         titleText = when {
                             processingIsPanorama -> "Stitching 360° Photo"
-                            processingIsImport -> if (processingImportIsVideo) "Building 3D from Video" else "Building 3D from Photos"
+                            processingIsImport -> if (processingImportIsVideo) "Building 3D from Video" else "Building 3D Space"
                             processingIsPhotoMode -> "Building Photo Mesh"
                             else -> "Processing 3D Model"
                         },

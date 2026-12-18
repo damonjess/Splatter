@@ -753,7 +753,7 @@ class SfmReconstructor(
         }
         mesh.computeNormals()
 
-        onProgress?.invoke("Photo SfM done — ${points.size} points, $registeredCount frames", 98)
+        onProgress?.invoke("Camera solve done — ${points.size} points, $registeredCount frames", 98)
         return SfmResult(poses.toList(), pointXyz, pointRgb, tracks, mesh)
     }
 

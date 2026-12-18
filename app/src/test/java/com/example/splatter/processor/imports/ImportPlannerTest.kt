@@ -81,4 +81,10 @@ class ImportPlannerTest {
         assertTrue(chosen.zipWithNext().all { (a, b) -> b > a })
         assertTrue(abs((chosen[30] - chosen[0]) - 100) <= 3)
     }
+
+    @Test
+    fun spaceMinimumFitsInsidePickerLimit() {
+        assertTrue(ImportPlanner.SPACE_MIN_PHOTOS >= 20)
+        assertTrue(ImportPlanner.SPACE_MIN_PHOTOS <= ImportPlanner.MAX_PHOTOS)
+    }
 }

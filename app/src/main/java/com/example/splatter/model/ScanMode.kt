@@ -63,18 +63,22 @@ enum class ScanMode(
         description = "0.5–8.0 m depth • 12 mm fusion voxel • Works where depth fails (shiny/thin/dark) • PLY + OBJ + GLB export"
     ),
 
-    /** Photos picked from the gallery, reconstructed with photo-only SfM. */
+    /**
+     * Polycam Space-style photo space scan: overlapping photos of one room,
+     * reconstructed into a photo-textured 3D mesh with photo-only SfM.
+     * No floor plan or metric measurements (gallery photos have no depth).
+     */
     PHOTOS(
         id = "PHOTOS",
-        displayName = "Photos → 3D",
+        displayName = "Space",
         minDepthMeters = 0.3f,
         maxDepthMeters = 10.0f,
         voxelSizeMeters = 0.012f,
         maxPointLimit = 1_500_000,
         enablePlaneDetection = false,
-        detailLevelText = "Textured 3D from 6–60 overlapping photos",
+        detailLevelText = "Photo-textured 3D space from 20–60 overlapping photos",
         scanDurationText = "Gallery import",
-        description = "Pick lots of photos of an object from different angles. Splatter solves the camera path, builds a textured mesh and estimates scale."
+        description = "Space mode: pick 20–60 sharp photos around one room. Splatter solves the camera path, builds a photo-textured 3D space mesh and estimates scale, all on device."
     ),
 
     /** A video picked from the gallery, sampled into frames and reconstructed with SfM. */
