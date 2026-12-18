@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.util.Log
 import com.example.splatter.model.SpaceScanType
 import com.example.splatter.processor.CameraPose
+import com.example.splatter.processor.DepthIntrinsics
 import com.example.splatter.processor.FrameProcessor
 import com.example.splatter.processor.PhotogrammetryProcessor
 import com.example.splatter.processor.mesh.DepthFilters
@@ -71,6 +72,13 @@ object SpaceReconstructor {
     private class DepthData(val values: ShortArray, val width: Int, val height: Int)
     private class BitmapData(val pixels: IntArray, val width: Int, val height: Int)
 
+    private class PreparedDepth(
+        val frame: DepthFrame,
+        val intrinsics: DepthIntrinsics,
+        val confidenceUsed: Boolean,
+        val validFraction: Float
+    )
+
     private class ColorView(
         val frame: FrameInfo,
         val depth: DepthData?,
@@ -97,7 +105,8 @@ object SpaceReconstructor {
         for (name in listOf(
             PLY_FILENAME, OBJ_FILENAME, GLB_FILENAME, MTL_FILENAME, TEXTURE_FILENAME,
             SpaceUvStore.FILENAME, SpaceLayout.FILENAME, SpaceLayout.SVG_FILENAME,
-            SpaceMetadata.FILENAME, SpaceMeasurementsStore.FILENAME
+            SpaceMetadata.FILENAME, SpaceMeasurementsStore.FILENAME,
+            SpaceDiagnostics.FILENAME
         )) {
             File(datasetDir, name).delete()
         }
@@ -107,10 +116,74 @@ object SpaceReconstructor {
             Log.w(TAG, "No usable pose+rgb frames found in ${datasetDir.absolutePath}")
             return@withContext null
         }
-        val depthFrames = frames.filter { it.hasDepth(datasetDir) }
+
+        // ---- capture/tracking summary + motion outliers ----
+        val allPoses = frames.mapIndexed { i, f -> SpaceFramePose(i, f.timestamp, f.pose) }
+        val motionOutliers = SpaceKeyframeSelector.motionOutlierIndices(allPoses)
+        val outlierDetails = ArrayList<String>()
+        for (pos in motionOutliers.sorted()) {
+            if (pos <= 0 || pos >= frames.size) continue
+            val prev = frames[pos - 1]
+            val cur = frames[pos]
+            val dx = cur.pose[12] - prev.pose[12]
+            val dy = cur.pose[13] - prev.pose[13]
+            val dz = cur.pose[14] - prev.pose[14]
+            val step = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            val rot = angleBetweenDegrees(allPoses[pos - 1].forward(), allPoses[pos].forward())
+            outlierDetails.add("${cur.timestamp}:${(step * 100).toInt()}cm/${rot.toInt()}deg/" +
+                "${cur.timestamp - prev.timestamp}ms")
+        }
+        val usableFrames = frames.filterIndexed { idx, _ -> idx !in motionOutliers }
+        val allDepthFramesRaw = frames.filter { it.hasDepth(datasetDir) }
+        val depthFrames = usableFrames.filter { it.hasDepth(datasetDir) }
         if (depthFrames.isEmpty()) {
             Log.w(TAG, "No depth frames found in ${datasetDir.absolutePath}")
             return@withContext null
+        }
+
+        // Map each frame to the previous saved depth frame (even a frame later
+        // rejected as a motion outlier) so depth consistency can be checked
+        // against the closest capture in time.
+        val previousDepthFrame = HashMap<Long, FrameInfo>()
+        var rawPrevDepth: FrameInfo? = null
+        for (f in allDepthFramesRaw) {
+            if (rawPrevDepth != null && f.timestamp - rawPrevDepth.timestamp in 1..1_000L) {
+                previousDepthFrame[f.timestamp] = rawPrevDepth
+            }
+            rawPrevDepth = f
+        }
+
+        var pathLength = 0f
+        var maxFrameStep = 0f
+        var maxFrameRotation = 0f
+        var maxFrameGapMs = 0L
+        for (i in 1 until frames.size) {
+            val dx = frames[i].pose[12] - frames[i - 1].pose[12]
+            val dy = frames[i].pose[13] - frames[i - 1].pose[13]
+            val dz = frames[i].pose[14] - frames[i - 1].pose[14]
+            val step = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            pathLength += step
+            if (step > maxFrameStep) maxFrameStep = step
+            val rot = angleBetweenDegrees(allPoses[i - 1].forward(), allPoses[i].forward())
+            if (rot > maxFrameRotation) maxFrameRotation = rot
+            val gap = frames[i].timestamp - frames[i - 1].timestamp
+            if (gap > maxFrameGapMs) maxFrameGapMs = gap
+        }
+        var maxDepthGapMs = 0L
+        for (i in 1 until depthFrames.size) {
+            val gap = depthFrames[i].timestamp - depthFrames[i - 1].timestamp
+            if (gap > maxDepthGapMs) maxDepthGapMs = gap
+        }
+        val missingDepthFrames = frames.size - allDepthFramesRaw.size
+        val missingConfidenceFrames = allDepthFramesRaw.count {
+            !File(datasetDir, "confidence_${it.timestamp}.raw").isFile
+        }
+        val firstDepthIntrinsics = depthFrames.firstNotNullOfOrNull { frame ->
+            val depth = loadDepth(datasetDir, frame.timestamp) ?: return@firstNotNullOfOrNull null
+            DepthIntrinsics.fromImage(
+                frame.fx, frame.fy, frame.cx, frame.cy,
+                frame.imgWidth, frame.imgHeight, depth.width, depth.height
+            )
         }
 
         // ---- keyframes ----
@@ -118,13 +191,18 @@ object SpaceReconstructor {
             depthFrames, config.maxGeometryFrames, config.keyframeTranslationM, config.keyframeRotationDeg
         )
         val colorFrames = selectFrames(
-            frames, config.maxColorViews, config.keyframeTranslationM * 0.8f, config.keyframeRotationDeg * 0.8f
+            usableFrames, config.maxColorViews, config.keyframeTranslationM * 0.8f, config.keyframeRotationDeg * 0.8f
         )
         if (geometryFrames.isEmpty()) {
             Log.w(TAG, "No geometry keyframes selected")
             return@withContext null
         }
-        Log.i(TAG, "Space ${scanType.id}: ${frames.size} frames, ${geometryFrames.size} geometry keyframes, ${colorFrames.size} colour views")
+        Log.i(
+            TAG,
+            "Space ${scanType.id}: ${frames.size} frames, " +
+                "${motionOutliers.size} motion outliers, ${depthFrames.size} depth frames, " +
+                "${geometryFrames.size} geometry keyframes, ${colorFrames.size} colour views"
+        )
 
         // ---- depth fusion ----
         val fuser = DepthMeshFuser(
@@ -134,41 +212,90 @@ object SpaceReconstructor {
             depthToleranceFactor = config.depthToleranceFactor
         )
         var fusedFrames = 0
+        var fusionSkippedOverlap = 0
+        var fusionSkippedIntrinsics = 0
+        var fusionLoadFailures = 0
+        var overlapChecks = 0
+        val overlapMedians = ArrayList<Float>()
+        val overlapInliers = ArrayList<Float>()
+        var confidenceUsedFrames = 0
+        var confidenceMissingFrames = 0
+        val strideCounts = IntArray(9)
+        var quadsEvaluated = 0
+        var fullQuadsEmitted = 0
+        var partialQuadsEmitted = 0
+        var quadsMissingDepth = 0
+        var quadsOutOfRange = 0
+        var quadsDepthJump = 0
+        var quadsAlreadyCovered = 0
+        var minValidDepthFraction = 1f
         for ((index, frame) in geometryFrames.withIndex()) {
             ensureActive()
             if (fuser.isFull) {
                 Log.i(TAG, "Triangle cap reached after ${index + 1}/${geometryFrames.size} frames")
                 break
             }
-            val depth = loadDepth(datasetDir, frame.timestamp) ?: continue
-            val confidence = loadConfidence(datasetDir, frame.timestamp, depth.width, depth.height)
-            if (confidence != null) {
-                PhotogrammetryProcessor.maskLowConfidenceDepth(
-                    depth.values, confidence, config.confidenceThreshold
-                )
+            val prepared = prepareDepth(datasetDir, frame, config, median = true)
+            if (prepared == null) {
+                val depthExists = frame.hasDepth(datasetDir)
+                if (depthExists) fusionSkippedIntrinsics++ else fusionLoadFailures++
+                continue
             }
-            val filtered = DepthFilters.medianFilter3x3(depth.values, depth.width, depth.height)
-            val depthFx = (frame.fx * depth.width / frame.imgWidth).coerceAtLeast(1f)
-            val depthFy = (frame.fy * depth.height / frame.imgHeight).coerceAtLeast(1f)
-            val depthCx = frame.cx * depth.width / frame.imgWidth
-            val depthCy = frame.cy * depth.height / frame.imgHeight
-            val medianDepthM = DepthFilters.medianDepthMm(filtered) / 1000f
+            val currentDepth = prepared.frame
+
+            // Compare the keyframe with the closest saved depth frame in time.
+            // Only a severe disagreement (tracking jump / stale depth buffer)
+            // is dropped; small viewpoint changes and occlusion edges are normal.
+            val previousInfo = previousDepthFrame[frame.timestamp]
+            if (previousInfo != null) {
+                val previousPrepared = prepareDepth(datasetDir, previousInfo, config, median = false)
+                if (previousPrepared != null) {
+                    val overlap = SpaceDepthOverlap.evaluate(
+                        previousPrepared.frame,
+                        currentDepth,
+                        config.minDepthMeters,
+                        config.maxDepthMeters,
+                        sampleStep = 4
+                    )
+                    if (overlap != null && overlap.samples >= 60) {
+                        overlapChecks++
+                        overlapMedians.add(overlap.medianAbsErrorM)
+                        overlapInliers.add(overlap.inlierFraction)
+                        if (overlap.medianAbsErrorM > 0.15f && overlap.inlierFraction < 0.25f) {
+                            fusionSkippedOverlap++
+                            Log.w(
+                                TAG,
+                                "Skipping depth keyframe ${frame.timestamp}: " +
+                                    "overlap residual ${(overlap.medianAbsErrorM * 100).toInt()} cm, " +
+                                    "inliers ${(overlap.inlierFraction * 100).toInt()}%"
+                            )
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if (prepared.confidenceUsed) confidenceUsedFrames++ else confidenceMissingFrames++
+            if (prepared.validFraction < minValidDepthFraction) minValidDepthFraction = prepared.validFraction
+            val medianDepthM = DepthFilters.medianDepthMm(currentDepth.depthMm) / 1000f
             val stride = if (medianDepthM > 0f) {
-                DepthFilters.suggestStride(medianDepthM, depthFx, config.voxelSizeMeters * 1.5f)
+                DepthFilters.suggestStride(medianDepthM, currentDepth.fx, config.voxelSizeMeters * 1.5f)
             } else 1
-            fuser.fuseFrame(
-                frame = DepthFrame(
-                    depthMm = filtered,
-                    depthWidth = depth.width,
-                    depthHeight = depth.height,
-                    pose = frame.pose,
-                    fx = depthFx, fy = depthFy, cx = depthCx, cy = depthCy
-                ),
+            strideCounts[stride.coerceIn(0, 8)]++
+            val fused = fuser.fuseFrame(
+                frame = currentDepth,
                 minDepthM = config.minDepthMeters,
                 maxDepthM = config.maxDepthMeters,
                 stride = stride
             )
             fusedFrames++
+            quadsEvaluated += fused.quadsEvaluated
+            fullQuadsEmitted += fused.fullQuadsEmitted
+            partialQuadsEmitted += fused.partialQuadsEmitted
+            quadsMissingDepth += fused.quadsMissingDepth
+            quadsOutOfRange += fused.quadsOutOfRange
+            quadsDepthJump += fused.quadsDepthJump
+            quadsAlreadyCovered += fused.quadsAlreadyCovered
             val percent = 8 + ((index + 1).toFloat() / geometryFrames.size * 46).toInt()
             onProgress(
                 FrameProcessor.ProcessingProgress(
@@ -180,6 +307,8 @@ object SpaceReconstructor {
         }
 
         var mesh = fuser.buildMesh()
+        val rawTriangleCount = mesh.triangleCount
+        val rawVertexCount = mesh.vertexCount
         if (mesh.triangleCount == 0) {
             Log.w(TAG, "Space mesh came out empty")
             return@withContext null
@@ -194,6 +323,7 @@ object SpaceReconstructor {
         if (mesh.triangleCount == 0) return@withContext null
         mesh.laplacianSmooth(iterations = config.smoothingIterations.coerceAtLeast(0), alpha = config.smoothingAlpha)
         mesh.computeNormals()
+        val meshStats = SpaceMeshStats.summarize(mesh)
 
         val stats = SpaceCaptureStatsStore.load(datasetDir)
 
@@ -246,6 +376,9 @@ object SpaceReconstructor {
         var atlasResult: TextureAtlasResult? = null
         var jpegBytes: ByteArray? = null
         var meshBaked = false
+        var atlasPrepared = false
+        var atlasNeededViews = 0
+        var atlasAssignedViews = 0
 
         if (colorViews.isNotEmpty()) {
             try {
@@ -263,7 +396,9 @@ object SpaceReconstructor {
                 }
                 val builder = SpaceTextureAtlas.prepare(mesh, metas, config.atlasMaxSize)
                 if (builder != null) {
+                    atlasPrepared = true
                     val needed = builder.viewsNeeded()
+                    atlasNeededViews = needed.size
                     for ((k, viewIndex) in needed.withIndex()) {
                         ensureActive()
                         onProgress(
@@ -284,6 +419,7 @@ object SpaceReconstructor {
                         }
                     }
                     val result = builder.finish()
+                    atlasAssignedViews = result.assignedViewCount
                     if (result.valid) {
                         val encoded = encodeAtlasJpeg(result)
                         if (encoded != null) {
@@ -411,6 +547,126 @@ object SpaceReconstructor {
             File(datasetDir, SpaceUvStore.FILENAME).delete()
         }
 
+        // ---- diagnostics ----
+        try {
+            val diag = SpaceDiagnosticsBuilder()
+            diag.section("capture")
+            diag.line("scan_type", scanType.id)
+            diag.line("duration_ms", durationMs)
+            diag.line("frames", frames.size)
+            diag.line("frames_with_depth", allDepthFramesRaw.size)
+            diag.line("frames_missing_depth", missingDepthFrames)
+            diag.line("frames_missing_confidence", missingConfidenceFrames)
+            diag.line("max_frame_gap_ms", maxFrameGapMs)
+            diag.line("max_depth_gap_ms", maxDepthGapMs)
+            diag.line("geometry_frames_selected", geometryFrames.size)
+            diag.line("geometry_frames_fused", fusedFrames)
+            diag.line("geometry_frames_skipped_overlap", fusionSkippedOverlap)
+            diag.line("geometry_frames_skipped_intrinsics", fusionSkippedIntrinsics)
+            diag.line("geometry_frames_load_failed", fusionLoadFailures)
+            diag.line("color_views_selected", colorFrames.size)
+            diag.line("confidence_frames_used", confidenceUsedFrames)
+            diag.line("confidence_frames_missing", confidenceMissingFrames)
+            val confidenceDimsFiles = allDepthFramesRaw.count {
+                File(datasetDir, "confdims_${it.timestamp}.txt").isFile
+            }
+            diag.line("confidence_dims_files", confidenceDimsFiles)
+            firstDepthIntrinsics?.let { intr ->
+                diag.line("image_size", "${intr.imageWidth}x${intr.imageHeight}")
+                diag.line("depth_size", "${intr.depthWidth}x${intr.depthHeight}")
+                diag.line("depth_image_to_depth_scale", intr.imageToDepthScale)
+                diag.line("depth_fx", intr.fx)
+                diag.line("depth_fy", intr.fy)
+                diag.line("depth_cx", intr.cx)
+                diag.line("depth_cy", intr.cy)
+                diag.line("depth_crop_left_px", (intr.imageWidth - intr.depthWidth / intr.imageToDepthScale) * 0.5f)
+                diag.line("depth_crop_top_px", (intr.imageHeight - intr.depthHeight / intr.imageToDepthScale) * 0.5f)
+            }
+
+            diag.section("tracking")
+            diag.line("path_length_m", pathLength)
+            diag.line("max_frame_step_m", maxFrameStep)
+            diag.line("max_frame_rotation_deg", maxFrameRotation)
+            diag.line("motion_outliers", motionOutliers.size)
+            if (outlierDetails.isNotEmpty()) {
+                diag.line("motion_outlier_details", outlierDetails.joinToString("; "))
+            }
+            diag.line("depth_overlap_checks", overlapChecks)
+            diag.line("depth_overlap_median_cm", medianOf(overlapMedians) * 100f)
+            diag.line("depth_overlap_max_cm", (overlapMedians.maxOrNull() ?: 0f) * 100f)
+            diag.line("depth_overlap_min_inliers_pct", (overlapInliers.minOrNull() ?: 0f) * 100f)
+
+            diag.section("fusion")
+            diag.line("min_valid_depth_fraction", minValidDepthFraction)
+            diag.line("stride_counts", strideCounts.withIndex().filter { it.value > 0 }
+                .joinToString(",") { "${it.index}:${it.value}" })
+            diag.line("quads_evaluated", quadsEvaluated)
+            diag.line("full_quads_emitted", fullQuadsEmitted)
+            diag.line("partial_quads_emitted", partialQuadsEmitted)
+            diag.line("quads_missing_depth", quadsMissingDepth)
+            diag.line("quads_out_of_range", quadsOutOfRange)
+            diag.line("quads_depth_jump", quadsDepthJump)
+            diag.line("quads_already_covered", quadsAlreadyCovered)
+            diag.line("raw_triangles", rawTriangleCount)
+            diag.line("raw_vertices", rawVertexCount)
+
+            diag.section("mesh")
+            diag.line("triangles", meshStats.triangles)
+            diag.line("vertices", meshStats.vertices)
+            diag.line("unique_positions", meshStats.uniquePositions)
+            diag.line("boundary_edges", meshStats.boundaryEdges)
+            diag.line("manifold_edges", meshStats.manifoldEdges)
+            diag.line("non_manifold_edges", meshStats.nonManifoldEdges)
+            diag.line("connected_components", meshStats.connectedComponents)
+            diag.line("surface_area_m2", meshStats.surfaceAreaM2)
+            diag.line("bbox_min", "${meshStats.bboxMinX},${meshStats.bboxMinY},${meshStats.bboxMinZ}")
+            diag.line("bbox_max", "${meshStats.bboxMaxX},${meshStats.bboxMaxY},${meshStats.bboxMaxZ}")
+
+            diag.section("texture")
+            diag.line("mode", if (atlasResult != null) "atlas" else "vertex_colors")
+            diag.line("atlas_prepared", atlasPrepared)
+            diag.line("views_needed", atlasNeededViews)
+            diag.line("views_assigned", atlasAssignedViews)
+            val gains = colorViews.map { it.gain }
+            diag.line("gain_r_min", gains.minOfOrNull { it.r } ?: 1f)
+            diag.line("gain_r_max", gains.maxOfOrNull { it.r } ?: 1f)
+            diag.line("gain_g_min", gains.minOfOrNull { it.g } ?: 1f)
+            diag.line("gain_g_max", gains.maxOfOrNull { it.g } ?: 1f)
+            diag.line("gain_b_min", gains.minOfOrNull { it.b } ?: 1f)
+            diag.line("gain_b_max", gains.maxOfOrNull { it.b } ?: 1f)
+            val atlas = atlasResult
+            if (atlas != null) {
+                diag.line("atlas_size", "${atlas.width}x${atlas.height}")
+                diag.line("charts", atlas.chartCount)
+                diag.line("painted_triangles", atlas.paintedTriangles)
+                diag.line("total_triangles", atlas.totalTriangles)
+                diag.line("painted_texels", atlas.paintedTexels)
+                diag.line("chart_triangle_texels", atlas.chartTriangleTexels)
+                val atlasTexels = (atlas.width.toLong() * atlas.height).coerceAtLeast(1L).toFloat()
+                diag.line("painted_texels_pct", atlas.paintedTexels / atlasTexels * 100f)
+                diag.line("chart_texel_fill_pct", atlas.chartTriangleTexels / atlasTexels * 100f)
+                if (meshStats.surfaceAreaM2 > 0f) {
+                    diag.line(
+                        "density_px_per_m",
+                        kotlin.math.sqrt(atlas.chartTriangleTexels / meshStats.surfaceAreaM2)
+                    )
+                }
+            }
+            diag.line("textured_obj", texturedObj)
+            diag.line("textured_glb", texturedGlb)
+
+            val report = diag.build()
+            SpaceDiagnostics.save(datasetDir, report)
+            Log.i(
+                TAG,
+                "Space diagnostics: ${meshStats.triangles} tris, ${meshStats.uniquePositions} unique verts, " +
+                    "${atlasResult?.chartCount ?: 0} charts, " +
+                    "${overlapMedians.size} overlap checks"
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not build Space diagnostics: ${e.message}")
+        }
+
         // ---- metadata ----
         val metadata = SpaceMetadata(
             scanType = scanType,
@@ -523,6 +779,65 @@ object SpaceReconstructor {
         }
     }
 
+    private fun prepareDepth(
+        datasetDir: File,
+        frame: FrameInfo,
+        config: SpaceConfig,
+        median: Boolean
+    ): PreparedDepth? {
+        val depth = loadDepth(datasetDir, frame.timestamp) ?: return null
+        val confidence = loadConfidence(datasetDir, frame.timestamp, depth.width, depth.height)
+        if (confidence != null) {
+            PhotogrammetryProcessor.maskLowConfidenceDepth(
+                depth.values, confidence, config.confidenceThreshold
+            )
+        }
+        val values = if (median) {
+            DepthFilters.medianFilter3x3(depth.values, depth.width, depth.height)
+        } else {
+            depth.values
+        }
+        val intrinsics = DepthIntrinsics.fromImage(
+            frame.fx, frame.fy, frame.cx, frame.cy,
+            frame.imgWidth, frame.imgHeight, depth.width, depth.height
+        ) ?: return null
+        val minMm = (config.minDepthMeters * 1000f).toInt()
+        val maxMm = (config.maxDepthMeters * 1000f).toInt()
+        var valid = 0
+        for (v in values) {
+            val mm = v.toInt() and 0xFFFF
+            if (mm in minMm..maxMm) valid++
+        }
+        val validFraction = if (values.isEmpty()) 0f else valid.toFloat() / values.size
+        return PreparedDepth(
+            frame = DepthFrame(
+                depthMm = values,
+                depthWidth = depth.width,
+                depthHeight = depth.height,
+                pose = frame.pose,
+                fx = intrinsics.fx,
+                fy = intrinsics.fy,
+                cx = intrinsics.cx,
+                cy = intrinsics.cy
+            ),
+            intrinsics = intrinsics,
+            confidenceUsed = confidence != null,
+            validFraction = validFraction
+        )
+    }
+
+    private fun medianOf(values: List<Float>): Float {
+        if (values.isEmpty()) return 0f
+        val sorted = values.toFloatArray()
+        sorted.sort()
+        return sorted[sorted.size / 2]
+    }
+
+    private fun angleBetweenDegrees(a: FloatArray, b: FloatArray): Float {
+        val dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).coerceIn(-1f, 1f)
+        return Math.toDegrees(Math.acos(dot.toDouble())).toFloat()
+    }
+
     private fun loadDepth(datasetDir: File, timestamp: Long): DepthData? {
         val depthFile = File(datasetDir, "depth_$timestamp.raw")
         if (!depthFile.isFile) return null
@@ -568,6 +883,15 @@ object SpaceReconstructor {
         val file = File(datasetDir, "confidence_$timestamp.raw")
         if (!file.isFile) return null
         return try {
+            val dimsFile = File(datasetDir, "confdims_$timestamp.txt")
+            if (dimsFile.isFile) {
+                val parts = dimsFile.readText().trim().split(",")
+                if (parts.size >= 2) {
+                    val cw = parts[0].trim().toIntOrNull() ?: return null
+                    val ch = parts[1].trim().toIntOrNull() ?: return null
+                    if (cw != width || ch != height) return null
+                }
+            }
             val bytes = file.readBytes()
             if (bytes.size == width * height) bytes else null
         } catch (_: Exception) {

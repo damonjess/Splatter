@@ -143,6 +143,10 @@ internal class FloatList(initialCapacity: Int = 1024) {
 
     operator fun get(index: Int): Float = data[index]
 
+    operator fun set(index: Int, value: Float) {
+        data[index] = value
+    }
+
     fun add(value: Float) {
         if (size == data.size) data = data.copyOf(data.size * 2)
         data[size++] = value
@@ -164,6 +168,10 @@ internal class IntList(initialCapacity: Int = 1024) {
         private set
 
     operator fun get(index: Int): Int = data[index]
+
+    operator fun set(index: Int, value: Int) {
+        data[index] = value
+    }
 
     fun add(value: Int) {
         if (size == data.size) data = data.copyOf(data.size * 2)

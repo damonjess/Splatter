@@ -1993,10 +1993,14 @@ class MainActivity : ComponentActivity() {
             val focal = intrinsics.focalLength
             val principal = intrinsics.principalPoint
             val imageDims = intrinsics.imageDimensions
-            val fx = focal[0] * dw / imageDims[0].coerceAtLeast(1)
-            val fy = focal[1] * dh / imageDims[1].coerceAtLeast(1)
-            val cx = principal[0] * dw / imageDims[0].coerceAtLeast(1)
-            val cy = principal[1] * dh / imageDims[1].coerceAtLeast(1)
+            val depthIntrinsics = com.example.splatter.processor.DepthIntrinsics.fromImage(
+                focal[0], focal[1], principal[0], principal[1],
+                imageDims[0], imageDims[1], dw, dh
+            )
+            val fx = depthIntrinsics?.fx ?: (focal[0] * dw / imageDims[0].coerceAtLeast(1))
+            val fy = depthIntrinsics?.fy ?: (focal[1] * dh / imageDims[1].coerceAtLeast(1))
+            val cx = depthIntrinsics?.cx ?: (principal[0] * dw / imageDims[0].coerceAtLeast(1))
+            val cy = depthIntrinsics?.cy ?: (principal[1] * dh / imageDims[1].coerceAtLeast(1))
 
             // Mean confidence 0..100 over the depth grid (sampled every 2 px).
             var confidencePercent = -1

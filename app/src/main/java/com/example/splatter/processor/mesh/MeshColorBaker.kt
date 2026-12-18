@@ -1,5 +1,7 @@
 package com.example.splatter.processor.mesh
 
+import com.example.splatter.processor.DepthIntrinsics
+
 /**
  * One RGB view prepared for color baking.
  *
@@ -93,19 +95,25 @@ class MeshColorBaker(
             // Occlusion test against the raw depth map: only color the vertex
             // from views whose depth at this pixel agrees with the vertex depth
             if (depth != null && dW > 0 && dH > 0) {
-                val du = (u * dW / w).coerceIn(0, dW - 1)
-                val dv = (v * dH / h).coerceIn(0, dH - 1)
-                val depthMm = (depth[dv * dW + du].toInt() and 0xFFFF)
-                if (depthMm > 0) {
-                    val depthM = depthMm / 1000f
-                    // Tight tolerance: do not borrow colour from a surface
-                    // behind or in front of this vertex (edges, furniture).
-                    val tolerance = if (sharpColors) {
-                        maxOf(0.04f, 0.03f * camZ)
-                    } else {
-                        maxOf(0.08f, 0.06f * camZ)
+                // The depth image can be a centered crop of the photo (for
+                // example 160x90 depth from a 640x480 camera). Do not clamp
+                // outside the crop: there is no depth sample for those rays.
+                val depthIdx = DepthIntrinsics.depthIndexForImagePixel(
+                    u.toFloat(), v.toFloat(), w, h, dW, dH
+                )
+                if (depthIdx >= 0) {
+                    val depthMm = (depth[depthIdx].toInt() and 0xFFFF)
+                    if (depthMm > 0) {
+                        val depthM = depthMm / 1000f
+                        // Tight tolerance: do not borrow colour from a surface
+                        // behind or in front of this vertex (edges, furniture).
+                        val tolerance = if (sharpColors) {
+                            maxOf(0.04f, 0.03f * camZ)
+                        } else {
+                            maxOf(0.08f, 0.06f * camZ)
+                        }
+                        if (kotlin.math.abs(depthM - camZ) > tolerance) continue
                     }
-                    if (kotlin.math.abs(depthM - camZ) > tolerance) continue
                 }
             }
 

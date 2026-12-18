@@ -60,30 +60,11 @@ object FrameSaver {
             depthImage?.let { depth ->
                 val depthWidth = depth.width
                 val depthHeight = depth.height
-                val depthBuffer = depth.planes[0].buffer
-                val rowStride = depth.planes[0].rowStride
-                val pixelStride = depth.planes[0].pixelStride
-
-                val depthBytes = if (pixelStride == 2 && rowStride == depthWidth * 2) {
-                    // Tightly packed: copy directly
-                    ByteArray(depthBuffer.remaining()).also { depthBuffer.get(it) }
-                } else {
-                    // Row-stride padding present: strip it row by row
-                    val limit = depthBuffer.remaining()
-                    val out = ByteArray(depthWidth * depthHeight * 2)
-                    for (row in 0 until depthHeight) {
-                        val rowStart = row * rowStride
-                        for (col in 0 until depthWidth) {
-                            val srcIdx = rowStart + col * pixelStride
-                            if (srcIdx + 1 >= limit) break
-                            depthBuffer.position(srcIdx)
-                            val dst = (row * depthWidth + col) * 2
-                            out[dst] = depthBuffer.get()
-                            out[dst + 1] = depthBuffer.get()
-                        }
-                    }
-                    out
-                }
+                val plane = depth.planes[0]
+                val depthBytes = PlaneCopy.copyPlane(
+                    plane.buffer, plane.rowStride, plane.pixelStride,
+                    depthWidth, depthHeight, 2
+                )
 
                 val depthFile = File(storageDir, "depth_$timestamp.raw")
                 depthFile.writeBytes(depthBytes)
@@ -94,10 +75,18 @@ object FrameSaver {
             }
 
             confidenceImage?.let { conf ->
-                val confBuffer = conf.planes[0].buffer
-                val confBytes = ByteArray(confBuffer.remaining())
-                confBuffer.get(confBytes)
+                val cw = conf.width
+                val ch = conf.height
+                val plane = conf.planes[0]
+                // Confidence planes can have row padding or pixel stride just
+                // like the depth plane. A raw buffer copy misaligns the mask
+                // (or makes processing discard it) on those devices.
+                val confBytes = PlaneCopy.copyPlane(
+                    plane.buffer, plane.rowStride, plane.pixelStride,
+                    cw, ch, 1
+                )
                 File(storageDir, "confidence_$timestamp.raw").writeBytes(confBytes)
+                File(storageDir, "confdims_$timestamp.txt").writeText("$cw,$ch")
             }
 
             // 4. Save RGB Image

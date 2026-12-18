@@ -65,6 +65,60 @@ object SpaceKeyframeSelector {
         return evenlyThin(selected, maxFrames)
     }
 
+    /**
+     * Finds isolated tracking/motion spikes in a saved frame sequence.
+     *
+     * A frame is flagged only when its translation or rotation speed is both
+     * high in absolute terms and several times larger than the local median.
+     * Smooth fast motion keeps a high local median and is kept. Long capture
+     * gaps (app pause, missing frames) are not treated as single-frame jumps.
+     * Returns indices into [frames]. Pure Kotlin.
+     */
+    fun motionOutlierIndices(frames: List<SpaceFramePose>): Set<Int> {
+        if (frames.size < 4) return emptySet()
+        val steps = frames.size - 1
+        val speeds = FloatArray(steps)
+        val rotSpeeds = FloatArray(steps)
+        val forward = Array(frames.size) { frames[it].forward() }
+        for (i in 1 until frames.size) {
+            val dtMs = frames[i].timestampMs - frames[i - 1].timestampMs
+            if (dtMs <= 0L || dtMs > 5_000L) continue
+            val dt = dtMs / 1000f
+            val dx = frames[i].cameraX - frames[i - 1].cameraX
+            val dy = frames[i].cameraY - frames[i - 1].cameraY
+            val dz = frames[i].cameraZ - frames[i - 1].cameraZ
+            val moved = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            speeds[i - 1] = moved / dt
+            rotSpeeds[i - 1] = angleBetweenDegrees(forward[i - 1], forward[i]) / dt
+        }
+        val out = HashSet<Int>()
+        val neighbor = ArrayList<Float>(8)
+        for (i in 1 until frames.size) {
+            val stepIdx = i - 1
+            neighbor.clear()
+            for (k in maxOf(0, stepIdx - 4)..minOf(steps - 1, stepIdx + 4)) {
+                if (k != stepIdx) neighbor.add(speeds[k])
+            }
+            if (neighbor.size < 2) continue
+            neighbor.sort()
+            val medianSpeed = neighbor[neighbor.size / 2]
+            neighbor.clear()
+            for (k in maxOf(0, stepIdx - 4)..minOf(steps - 1, stepIdx + 4)) {
+                if (k != stepIdx) neighbor.add(rotSpeeds[k])
+            }
+            neighbor.sort()
+            val medianRot = neighbor[neighbor.size / 2]
+            val speed = speeds[stepIdx]
+            val rot = rotSpeeds[stepIdx]
+            if ((speed > 1.2f && speed > 4f * medianSpeed) ||
+                (rot > 120f && rot > 4f * medianRot)
+            ) {
+                out.add(i)
+            }
+        }
+        return out
+    }
+
     /** Always keeps the first and last selected index, evenly spaced between. */
     fun evenlyThin(indices: List<Int>, maxCount: Int): List<Int> {
         if (indices.size <= maxCount || maxCount <= 0) return indices

@@ -62,10 +62,23 @@ class DepthMeshFuser(
     private val voxelCoveredByFrame = HashMap<Long, Int>()
     private val positions = FloatList(1 shl 16)
     private val triangles = IntList(1 shl 16)
+    private val vertexSamples = IntList(1 shl 16)
 
     private var currentFrame = -1
 
-    data class FuseStats(val trianglesAdded: Int, val totalTriangles: Int, val totalVertices: Int)
+    data class FuseStats(
+        val trianglesAdded: Int,
+        val totalTriangles: Int,
+        val totalVertices: Int,
+        val quadsEvaluated: Int = 0,
+        val fullQuadsEmitted: Int = 0,
+        /** Quads with exactly three valid corners that still emit one triangle. */
+        val partialQuadsEmitted: Int = 0,
+        val quadsMissingDepth: Int = 0,
+        val quadsOutOfRange: Int = 0,
+        val quadsDepthJump: Int = 0,
+        val quadsAlreadyCovered: Int = 0
+    )
 
     val isFull: Boolean get() = triangles.size / 3 >= maxTriangles
 
@@ -88,6 +101,13 @@ class DepthMeshFuser(
     ): FuseStats {
         currentFrame++
         val trianglesBefore = triangles.size / 3
+        var quadsEvaluated = 0
+        var fullQuadsEmitted = 0
+        var partialQuadsEmitted = 0
+        var quadsMissingDepth = 0
+        var quadsOutOfRange = 0
+        var quadsDepthJump = 0
+        var quadsAlreadyCovered = 0
 
         val d = frame.depthMm
         val w = frame.depthWidth
@@ -100,39 +120,64 @@ class DepthMeshFuser(
             if (isFull) break
             for (u in 0 until w - 1 step stride) {
                 if (isFull) break
-
                 val i00 = v * w + u
                 val i10 = i00 + stride
                 val i01 = i00 + stride * w
                 val i11 = i01 + stride
                 if (i11 >= d.size) continue
+                quadsEvaluated++
 
-                val z00 = (d[i00].toInt() and 0xFFFF) / 1000f
-                val z10 = (d[i10].toInt() and 0xFFFF) / 1000f
-                val z01 = (d[i01].toInt() and 0xFFFF) / 1000f
-                val z11 = (d[i11].toInt() and 0xFFFF) / 1000f
-                if (z00 <= 0f || z10 <= 0f || z01 <= 0f || z11 <= 0f) continue
-                if (z00 < minDepthM || z00 > maxDepthM) continue
-                if (z10 < minDepthM || z10 > maxDepthM) continue
-                if (z01 < minDepthM || z01 > maxDepthM) continue
-                if (z11 < minDepthM || z11 > maxDepthM) continue
+                val raw00 = d[i00].toInt() and 0xFFFF
+                val raw10 = d[i10].toInt() and 0xFFFF
+                val raw01 = d[i01].toInt() and 0xFFFF
+                val raw11 = d[i11].toInt() and 0xFFFF
+                val z00 = raw00 / 1000f
+                val z10 = raw10 / 1000f
+                val z01 = raw01 / 1000f
+                val z11 = raw11 / 1000f
+                val ok00 = z00 >= minDepthM && z00 <= maxDepthM
+                val ok10 = z10 >= minDepthM && z10 <= maxDepthM
+                val ok01 = z01 >= minDepthM && z01 <= maxDepthM
+                val ok11 = z11 >= minDepthM && z11 <= maxDepthM
+                val validCount = (if (ok00) 1 else 0) + (if (ok10) 1 else 0) +
+                    (if (ok01) 1 else 0) + (if (ok11) 1 else 0)
+                if (validCount < 3) {
+                    if (raw00 == 0 || raw10 == 0 || raw01 == 0 || raw11 == 0) {
+                        quadsMissingDepth++
+                    } else {
+                        quadsOutOfRange++
+                    }
+                    continue
+                }
 
-                // Depth continuity: reject quads spanning a depth discontinuity.
-                // Raw depth is noisy (±1–3 cm between neighbours), so the
-                // tolerance must stay comfortably above sensor noise or curved
-                // surfaces get shredded into holes.
-                val zMin = minOf(z00, z10, z01, z11)
-                val zMax = maxOf(z00, z10, z01, z11)
-                val zAvg = (z00 + z10 + z01 + z11) * 0.25f
+                // Depth continuity over the valid corners. Reject quads spanning
+                // a depth discontinuity. A single invalid corner is handled by
+                // the partial-triangle path below so one noisy pixel does not
+                // punch a full quad-sized hole in the surface.
+                var zMin = Float.MAX_VALUE
+                var zMax = -Float.MAX_VALUE
+                var zSum = 0f
+                if (ok00) { if (z00 < zMin) zMin = z00; if (z00 > zMax) zMax = z00; zSum += z00 }
+                if (ok10) { if (z10 < zMin) zMin = z10; if (z10 > zMax) zMax = z10; zSum += z10 }
+                if (ok01) { if (z01 < zMin) zMin = z01; if (z01 > zMax) zMax = z01; zSum += z01 }
+                if (ok11) { if (z11 < zMin) zMin = z11; if (z11 > zMax) zMax = z11; zSum += z11 }
+                val zAvg = zSum / validCount
                 val tolerance = max(depthToleranceMin, depthToleranceFactor * zAvg)
-                if (zMax - zMin > tolerance) continue
+                if (zMax - zMin > tolerance) {
+                    quadsDepthJump++
+                    continue
+                }
 
-                // Camera-space unprojection (x right, y down, z forward)
-                val x00 = (u - cx) * z00 / fx; val y00 = (v - cy) * z00 / fy
                 val u10 = u + stride; val v01 = v + stride
-                val x10 = (u10 - cx) * z10 / fx; val y10 = (v - cy) * z10 / fy
-                val x01 = (u - cx) * z01 / fx; val y01 = (v01 - cy) * z01 / fy
-                val x11 = (u10 - cx) * z11 / fx; val y11 = (v01 - cy) * z11 / fy
+                // Camera-space unprojection (x right, y down, z forward)
+                val x00 = if (ok00) (u - cx) * z00 / fx else 0f
+                val y00 = if (ok00) (v - cy) * z00 / fy else 0f
+                val x10 = if (ok10) (u10 - cx) * z10 / fx else 0f
+                val y10 = if (ok10) (v - cy) * z10 / fy else 0f
+                val x01 = if (ok01) (u - cx) * z01 / fx else 0f
+                val y01 = if (ok01) (v01 - cy) * z01 / fy else 0f
+                val x11 = if (ok11) (u10 - cx) * z11 / fx else 0f
+                val y11 = if (ok11) (v01 - cy) * z11 / fy else 0f
 
                 // World-space positions
                 val wx00 = m[0] * x00 + m[4] * y00 + m[8] * z00 + m[12]
@@ -148,40 +193,91 @@ class DepthMeshFuser(
                 val wy11 = m[1] * x11 + m[5] * y11 + m[9] * z11 + m[13]
                 val wz11 = m[2] * x11 + m[6] * y11 + m[10] * z11 + m[14]
 
-                // Coverage suppression: if every corner voxel was already meshed
-                // by an EARLIER frame, this frame sees an already-covered surface
                 val k00 = voxelKey(wx00, wy00, wz00)
                 val k10 = voxelKey(wx10, wy10, wz10)
                 val k01 = voxelKey(wx01, wy01, wz01)
                 val k11 = voxelKey(wx11, wy11, wz11)
-                val c00 = voxelCoveredByFrame[k00]
-                val c10 = voxelCoveredByFrame[k10]
-                val c01 = voxelCoveredByFrame[k01]
-                val c11 = voxelCoveredByFrame[k11]
-                if (c00 != null && c00 < currentFrame &&
-                    c10 != null && c10 < currentFrame &&
-                    c01 != null && c01 < currentFrame &&
-                    c11 != null && c11 < currentFrame
-                ) continue
 
-                // Shared vertex indices (voxel-quantized dedup stitches frames)
-                val vi00 = getOrCreateVertex(k00, wx00, wy00, wz00)
-                val vi10 = getOrCreateVertex(k10, wx10, wy10, wz10)
-                val vi01 = getOrCreateVertex(k01, wx01, wy01, wz01)
-                val vi11 = getOrCreateVertex(k11, wx11, wy11, wz11)
+                if (validCount == 4) {
+                    // Coverage suppression: if every corner voxel was already
+                    // meshed by an EARLIER frame, skip the duplicate surface.
+                    val c00 = voxelCoveredByFrame[k00]
+                    val c10 = voxelCoveredByFrame[k10]
+                    val c01 = voxelCoveredByFrame[k01]
+                    val c11 = voxelCoveredByFrame[k11]
+                    if (c00 != null && c00 < currentFrame &&
+                        c10 != null && c10 < currentFrame &&
+                        c01 != null && c01 < currentFrame &&
+                        c11 != null && c11 < currentFrame
+                    ) {
+                        quadsAlreadyCovered++
+                        continue
+                    }
 
-                // Two triangles per quad, oriented so the face normal points
-                // back toward the capturing camera (normal.z < 0 in camera space).
-                // Returns whether anything was actually emitted so coverage is
-                // only marked for genuinely meshed surfaces.
-                val added1 = addOrientedTriangle(vi00, vi01, vi11, x00, y00, z00, x01, y01, z01, x11, y11, z11)
-                val added2 = addOrientedTriangle(vi00, vi11, vi10, x00, y00, z00, x11, y11, z11, x10, y10, z10)
+                    val vi00 = getOrCreateVertex(k00, wx00, wy00, wz00)
+                    val vi10 = getOrCreateVertex(k10, wx10, wy10, wz10)
+                    val vi01 = getOrCreateVertex(k01, wx01, wy01, wz01)
+                    val vi11 = getOrCreateVertex(k11, wx11, wy11, wz11)
 
-                if (added1 || added2) {
-                    voxelCoveredByFrame[k00] = currentFrame
-                    voxelCoveredByFrame[k10] = currentFrame
-                    voxelCoveredByFrame[k01] = currentFrame
-                    voxelCoveredByFrame[k11] = currentFrame
+                    // Two triangles per quad, oriented so the face normal points
+                    // back toward the capturing camera (normal.z < 0 in camera space).
+                    val added1 = addOrientedTriangle(vi00, vi01, vi11, x00, y00, z00, x01, y01, z01, x11, y11, z11)
+                    val added2 = addOrientedTriangle(vi00, vi11, vi10, x00, y00, z00, x11, y11, z11, x10, y10, z10)
+
+                    if (added1 || added2) {
+                        fullQuadsEmitted++
+                        voxelCoveredByFrame[k00] = currentFrame
+                        voxelCoveredByFrame[k10] = currentFrame
+                        voxelCoveredByFrame[k01] = currentFrame
+                        voxelCoveredByFrame[k11] = currentFrame
+                    }
+                } else {
+                    // Exactly three valid corners: emit the one valid triangle
+                    // instead of dropping the whole quad. This recovers thin
+                    // strips beside depth holes without bridging two missing
+                    // corners or smoothing real detail.
+                    val mask = (if (ok00) 1 else 0) or (if (ok10) 2 else 0) or
+                        (if (ok01) 4 else 0) or (if (ok11) 8 else 0)
+                    val cornerIndices = when (mask) {
+                        7 -> intArrayOf(0, 1, 2)
+                        11 -> intArrayOf(0, 1, 3)
+                        13 -> intArrayOf(0, 2, 3)
+                        14 -> intArrayOf(1, 2, 3)
+                        else -> continue
+                    }
+                    val keys = longArrayOf(k00, k10, k01, k11)
+                    val lx = floatArrayOf(x00, x10, x01, x11)
+                    val ly = floatArrayOf(y00, y10, y01, y11)
+                    val lz = floatArrayOf(z00, z10, z01, z11)
+                    val wx = floatArrayOf(wx00, wx10, wx01, wx11)
+                    val wy = floatArrayOf(wy00, wy10, wy01, wy11)
+                    val wz = floatArrayOf(wz00, wz10, wz01, wz11)
+                    val a = cornerIndices[0]; val b = cornerIndices[1]; val c = cornerIndices[2]
+                    val ca = voxelCoveredByFrame[keys[a]]
+                    val cb = voxelCoveredByFrame[keys[b]]
+                    val cc = voxelCoveredByFrame[keys[c]]
+                    if (ca != null && ca < currentFrame &&
+                        cb != null && cb < currentFrame &&
+                        cc != null && cc < currentFrame
+                    ) {
+                        quadsAlreadyCovered++
+                        continue
+                    }
+                    val va = getOrCreateVertex(keys[a], wx[a], wy[a], wz[a])
+                    val vb = getOrCreateVertex(keys[b], wx[b], wy[b], wz[b])
+                    val vc = getOrCreateVertex(keys[c], wx[c], wy[c], wz[c])
+                    if (addOrientedTriangle(
+                            va, vb, vc,
+                            lx[a], ly[a], lz[a],
+                            lx[b], ly[b], lz[b],
+                            lx[c], ly[c], lz[c]
+                        )
+                    ) {
+                        partialQuadsEmitted++
+                        voxelCoveredByFrame[keys[a]] = currentFrame
+                        voxelCoveredByFrame[keys[b]] = currentFrame
+                        voxelCoveredByFrame[keys[c]] = currentFrame
+                    }
                 }
             }
         }
@@ -189,7 +285,14 @@ class DepthMeshFuser(
         return FuseStats(
             trianglesAdded = triangles.size / 3 - trianglesBefore,
             totalTriangles = triangles.size / 3,
-            totalVertices = positions.size / 3
+            totalVertices = positions.size / 3,
+            quadsEvaluated = quadsEvaluated,
+            fullQuadsEmitted = fullQuadsEmitted,
+            partialQuadsEmitted = partialQuadsEmitted,
+            quadsMissingDepth = quadsMissingDepth,
+            quadsOutOfRange = quadsOutOfRange,
+            quadsDepthJump = quadsDepthJump,
+            quadsAlreadyCovered = quadsAlreadyCovered
         )
     }
 
@@ -232,9 +335,23 @@ class DepthMeshFuser(
 
     private fun getOrCreateVertex(key: Long, x: Float, y: Float, z: Float): Int {
         val existing = vertexIndexByVoxel[key]
-        if (existing != null) return existing
+        if (existing != null) {
+            // Running average inside the voxel: avoids the first-depth-pixel
+            // bias that made overlapping frames alternate between voxel
+            // corners and look jagged. It averages noise only within one
+            // voxel (1–2 cm), so real edges and details stay sharp.
+            val count = vertexSamples[existing] + 1
+            vertexSamples[existing] = count
+            val base = existing * 3
+            val inv = 1f / count
+            positions[base] = positions[base] + (x - positions[base]) * inv
+            positions[base + 1] = positions[base + 1] + (y - positions[base + 1]) * inv
+            positions[base + 2] = positions[base + 2] + (z - positions[base + 2]) * inv
+            return existing
+        }
         val index = positions.size / 3
         positions.add(x, y, z)
+        vertexSamples.add(1)
         vertexIndexByVoxel[key] = index
         return index
     }

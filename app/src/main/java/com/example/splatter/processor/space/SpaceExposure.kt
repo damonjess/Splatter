@@ -1,5 +1,6 @@
 package com.example.splatter.processor.space
 
+import com.example.splatter.processor.DepthIntrinsics
 import kotlin.math.sqrt
 
 /**
@@ -44,9 +45,14 @@ object SpaceExposure {
             var x = 0
             while (x < width) {
                 if (hasDepth) {
-                    val dx = ((x.toLong() * depthWidth) / width).toInt().coerceIn(0, depthWidth - 1)
-                    val dy = ((y.toLong() * depthHeight) / height).toInt().coerceIn(0, depthHeight - 1)
-                    val d = depthMm!![dy * depthWidth + dx].toInt() and 0xFFFF
+                    val depthIdx = DepthIntrinsics.depthIndexForImagePixel(
+                        x.toFloat(), y.toFloat(), width, height, depthWidth, depthHeight
+                    )
+                    if (depthIdx < 0) {
+                        x += step
+                        continue
+                    }
+                    val d = depthMm!![depthIdx].toInt() and 0xFFFF
                     if (d == 0) {
                         x += step
                         continue

@@ -1,5 +1,6 @@
 package com.example.splatter.processor.space
 
+import com.example.splatter.processor.DepthIntrinsics
 import com.example.splatter.processor.mesh.TriangleMesh
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -41,7 +42,11 @@ class TextureAtlasResult(
     val paintedTriangles: Int,
     val totalTriangles: Int,
     val chartCount: Int,
-    val valid: Boolean
+    val valid: Boolean,
+    val paintedTexels: Int = 0,
+    /** Sum of triangle areas in atlas texels, before chart padding. */
+    val chartTriangleTexels: Float = 0f,
+    val assignedViewCount: Int = 0
 )
 
 /**
@@ -91,7 +96,8 @@ class SpaceTextureAtlas private constructor(
         var rectW: Int = 0,
         var rectH: Int = 0,
         var density: Float = 0f,
-        var bestView: Int = -1
+        var bestView: Int = -1,
+        var meanSampleScore: Float = 0f
     )
 
     private val pos = mesh.positions
@@ -154,8 +160,6 @@ class SpaceTextureAtlas private constructor(
         val hasDepth = depthMap != null && meta.depthWidth > 0 && meta.depthHeight > 0
         val depthW = meta.depthWidth
         val depthH = meta.depthHeight
-        val depthScaleU = if (hasDepth) depthW.toFloat() / width else 0f
-        val depthScaleV = if (hasDepth) depthH.toFloat() / height else 0f
 
         fun projectToView(wx: Float, wy: Float, wz: Float): Long {
             val dx = wx - camX; val dy = wy - camY; val dz = wz - camZ
@@ -254,13 +258,24 @@ class SpaceTextureAtlas private constructor(
                             if (u in 0 until width && v in 0 until height) {
                                 var occluded = false
                                 if (hasDepth && depthMap != null) {
-                                    val du = (u * depthScaleU).toInt().coerceIn(0, depthW - 1)
-                                    val dv = (v * depthScaleV).toInt().coerceIn(0, depthH - 1)
-                                    val dmm = depthMap[dv * depthW + du].toInt() and 0xFFFF
-                                    if (dmm > 0) {
-                                        val depthM = dmm / 1000f
-                                        val tol = max(0.08f, 0.06f * vz)
-                                        if (vz - depthM > tol) occluded = true
+                                    // Map colour pixels to the depth crop. Pixels
+                                    // outside the crop have no depth sample and
+                                    // must not clamp to an unrelated border row.
+                                    val depthIdx = DepthIntrinsics.depthIndexForImagePixel(
+                                        u.toFloat(), v.toFloat(), width, height, depthW, depthH
+                                    )
+                                    if (depthIdx >= 0) {
+                                        val dmm = depthMap[depthIdx].toInt() and 0xFFFF
+                                        if (dmm > 0) {
+                                            val depthM = dmm / 1000f
+                                            val tol = max(0.07f, 0.045f * vz)
+                                            // Reject both a point behind the
+                                            // observed surface and a point far
+                                            // in front of it: the photo then
+                                            // shows another surface, not this
+                                            // foreground triangle.
+                                            if (abs(vz - depthM) > tol) occluded = true
+                                        }
                                     }
                                 }
                                 if (!occluded) {
@@ -380,10 +395,19 @@ class SpaceTextureAtlas private constructor(
             }
         }
 
-        val coverage = if (triangleCount > 0) paintedTriangles.toFloat() / triangleCount else 0f
         // Keep at least half the mesh photo-textured; below that, the vertex
         // colour baker gives a more even result than a mostly gray atlas.
         val valid = paintedTexels > 0 && paintedTriangles >= max(1, (triangleCount * 0.50f).toInt())
+        var chartTriTexels = 0.0
+        for (f in 0 until triangleCount) {
+            val uv0 = f * 6
+            val ax = cornersUvs[uv0] * S; val ay = cornersUvs[uv0 + 1] * S
+            val bx = cornersUvs[uv0 + 2] * S; val by = cornersUvs[uv0 + 3] * S
+            val cx = cornersUvs[uv0 + 4] * S; val cy = cornersUvs[uv0 + 5] * S
+            chartTriTexels += abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) * 0.5
+        }
+        var assignedViews = 0
+        for (v in views.indices) if (viewOffsets[v + 1] > viewOffsets[v]) assignedViews++
         return TextureAtlasResult(
             width = S,
             height = S,
@@ -392,7 +416,10 @@ class SpaceTextureAtlas private constructor(
             paintedTriangles = paintedTriangles,
             totalTriangles = triangleCount,
             chartCount = charts.size,
-            valid = valid
+            valid = valid,
+            paintedTexels = paintedTexels,
+            chartTriangleTexels = chartTriTexels.toFloat(),
+            assignedViewCount = assignedViews
         )
     }
 
@@ -401,7 +428,12 @@ class SpaceTextureAtlas private constructor(
         private const val MAX_ATLAS_TRIANGLES = SpaceLimits.MAX_TRIANGLES
         private const val MAX_CHART_TRIS = 24_000
         private const val MAX_CHART_SPAN_M = 4.2f
-        private const val CHART_NORMAL_DOT = 0.72f
+        /** Grouping uses smoothed face normals to survive depth noise. */
+        private const val CHART_SMOOTH_DOT = 0.60f
+        /** Raw face normals much more oblique than the seed are not projected. */
+        private const val CHART_FACE_DOT = 0.20f
+        /** Re-evaluate a triangle's own best view below this share of the chart score. */
+        private const val CHART_KEEP_SCORE_FRACTION = 0.15f
 
         /**
          * Charts and packs [mesh] and chooses a photo view for every triangle.
@@ -419,8 +451,11 @@ class SpaceTextureAtlas private constructor(
 
             // ---- face normals and centroids ----
             val faceN = FloatArray(triangleCount * 3)
+            val smoothN = FloatArray(triangleCount * 3)
             val centroids = FloatArray(triangleCount * 3)
             val validTri = BooleanArray(triangleCount)
+            val vertexNormals = mesh.normals
+            val hasVertexNormals = vertexNormals.size >= vertexCount * 3
             for (f in 0 until triangleCount) {
                 val ia = tri[f * 3]; val ib = tri[f * 3 + 1]; val ic = tri[f * 3 + 2]
                 if (ia !in 0 until vertexCount || ib !in 0 until vertexCount || ic !in 0 until vertexCount) continue
@@ -434,7 +469,27 @@ class SpaceTextureAtlas private constructor(
                 val nz = e1x * e2y - e1y * e2x
                 val len = sqrt(nx * nx + ny * ny + nz * nz)
                 if (len < 1e-9f || !len.isFinite()) continue
-                faceN[f * 3] = nx / len; faceN[f * 3 + 1] = ny / len; faceN[f * 3 + 2] = nz / len
+                val fnx = nx / len; val fny = ny / len; val fnz = nz / len
+                faceN[f * 3] = fnx; faceN[f * 3 + 1] = fny; faceN[f * 3 + 2] = fnz
+                // Smooth normal for chart grouping only: one noisy face normal
+                // must not fragment a flat wall into hundreds of tiny charts.
+                var snx = fnx; var sny = fny; var snz = fnz
+                if (hasVertexNormals) {
+                    var sx = vertexNormals[ia * 3] + vertexNormals[ib * 3] + vertexNormals[ic * 3]
+                    var sy = vertexNormals[ia * 3 + 1] + vertexNormals[ib * 3 + 1] + vertexNormals[ic * 3 + 1]
+                    var sz = vertexNormals[ia * 3 + 2] + vertexNormals[ib * 3 + 2] + vertexNormals[ic * 3 + 2]
+                    val sl = sqrt(sx * sx + sy * sy + sz * sz)
+                    if (sl > 1e-6f && sl.isFinite()) {
+                        sx /= sl; sy /= sl; sz /= sl
+                        // Keep the signed side of the geometric face normal.
+                        if (sx * fnx + sy * fny + sz * fnz > 0f) {
+                            snx = sx; sny = sy; snz = sz
+                        } else {
+                            snx = -sx; sny = -sy; snz = -sz
+                        }
+                    }
+                }
+                smoothN[f * 3] = snx; smoothN[f * 3 + 1] = sny; smoothN[f * 3 + 2] = snz
                 centroids[f * 3] = (ax + bx + cx) / 3f
                 centroids[f * 3 + 1] = (ay + by + cy) / 3f
                 centroids[f * 3 + 2] = (az + bz + cz) / 3f
@@ -464,7 +519,9 @@ class SpaceTextureAtlas private constructor(
             val chartList = ArrayList<Chart>(256)
             val queue = IntArray(MAX_CHART_TRIS + 8)
 
-            fun dotN(f: Int, nx: Float, ny: Float, nz: Float): Float =
+            fun dotSmoothN(f: Int, nx: Float, ny: Float, nz: Float): Float =
+                smoothN[f * 3] * nx + smoothN[f * 3 + 1] * ny + smoothN[f * 3 + 2] * nz
+            fun dotFaceN(f: Int, nx: Float, ny: Float, nz: Float): Float =
                 faceN[f * 3] * nx + faceN[f * 3 + 1] * ny + faceN[f * 3 + 2] * nz
 
             fun basis(nx: Float, ny: Float, nz: Float): FloatArray {
@@ -484,7 +541,7 @@ class SpaceTextureAtlas private constructor(
 
             for (seed in 0 until triangleCount) {
                 if (!validTri[seed] || visited[seed]) continue
-                val nx = faceN[seed * 3]; val ny = faceN[seed * 3 + 1]; val nz = faceN[seed * 3 + 2]
+                val nx = smoothN[seed * 3]; val ny = smoothN[seed * 3 + 1]; val nz = smoothN[seed * 3 + 2]
                 val b = basis(nx, ny, nz)
                 val ux = b[0]; val uy = b[1]; val uz = b[2]
                 val vx = b[3]; val vy = b[4]; val vz = b[5]
@@ -523,7 +580,8 @@ class SpaceTextureAtlas private constructor(
                             if (tail >= MAX_CHART_TRIS) break
                             val adj = vTris[k]
                             if (visited[adj]) continue
-                            if (dotN(adj, nx, ny, nz) < CHART_NORMAL_DOT) continue
+                            if (dotSmoothN(adj, nx, ny, nz) < CHART_SMOOTH_DOT) continue
+                            if (dotFaceN(adj, nx, ny, nz) < CHART_FACE_DOT) continue
                             if (!includeTri(adj)) continue
                             visited[adj] = true
                             queue[tail++] = adj
@@ -641,17 +699,23 @@ class SpaceTextureAtlas private constructor(
                 val u = v.fx * camX / camZ + v.cx
                 val vv = v.fy * camY / camZ + v.cy
                 if (u < 0f || u >= v.imgWidth || vv < 0f || vv >= v.imgHeight) return 0f
-                val facing = abs(-(nx * dx + ny * dy + nz * dz)) / dist
+                // Signed facing: the camera must see the front side of the
+                // triangle. Using abs() let a camera on the other side of a
+                // wall texture it with photos of the opposite room.
+                val facing = -(nx * dx + ny * dy + nz * dz) / dist
                 if (facing < 0.08f) return 0f
                 val depth = v.depthMm
                 if (depth != null && v.depthWidth > 0 && v.depthHeight > 0) {
-                    val du = (u * v.depthWidth / v.imgWidth).toInt().coerceIn(0, v.depthWidth - 1)
-                    val dv = (vv * v.depthHeight / v.imgHeight).toInt().coerceIn(0, v.depthHeight - 1)
-                    val dmm = depth[dv * v.depthWidth + du].toInt() and 0xFFFF
-                    if (dmm > 0) {
-                        val depthM = dmm / 1000f
-                        val tol = max(0.07f, 0.05f * camZ)
-                        if (abs(depthM - camZ) > tol) return 0f
+                    val depthIdx = DepthIntrinsics.depthIndexForImagePixel(
+                        u, vv, v.imgWidth, v.imgHeight, v.depthWidth, v.depthHeight
+                    )
+                    if (depthIdx >= 0) {
+                        val dmm = depth[depthIdx].toInt() and 0xFFFF
+                        if (dmm > 0) {
+                            val depthM = dmm / 1000f
+                            val tol = max(0.06f, 0.04f * camZ)
+                            if (abs(depthM - camZ) > tol) return 0f
+                        }
                     }
                 }
                 return (facing * facing * facing) / (dist2 * dist2 + 0.05f)
@@ -681,6 +745,7 @@ class SpaceTextureAtlas private constructor(
                     if (valid >= max(1, (sampleCount + 1) / 2) && sum > bestScore) {
                         bestScore = sum
                         bestView = v
+                        chart.meanSampleScore = sum / valid.coerceAtLeast(1)
                     }
                 }
                 chart.bestView = bestView
@@ -710,8 +775,12 @@ class SpaceTextureAtlas private constructor(
                 val cx = centroids[f * 3]; val cy = centroids[f * 3 + 1]; val cz = centroids[f * 3 + 2]
                 val nx = faceN[f * 3]; val ny = faceN[f * 3 + 1]; val nz = faceN[f * 3 + 2]
                 var chosen = -1
-                val chartView = charts[triChart[f]].bestView
-                if (chartView >= 0 && scoreView(chartView, cx, cy, cz, nx, ny, nz) > 0f) {
+                val chart = charts[triChart[f]]
+                val chartView = chart.bestView
+                val chartScore = if (chartView >= 0) scoreView(chartView, cx, cy, cz, nx, ny, nz) else 0f
+                val keepChartView = chartView >= 0 && chartScore > 0f &&
+                    chartScore >= chart.meanSampleScore * CHART_KEEP_SCORE_FRACTION
+                if (keepChartView) {
                     chosen = chartView
                 } else {
                     var best = 0f
@@ -741,6 +810,7 @@ class SpaceTextureAtlas private constructor(
                             if (s > best) { best = s; chosen = v }
                         }
                     }
+                    if (chosen < 0 && chartScore > 0f) chosen = chartView
                 }
                 triAssigned[f] = chosen
                 if (chosen >= 0) {
