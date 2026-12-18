@@ -107,6 +107,33 @@ class SpaceLiveTrackerTest {
     }
 
     @Test
+    fun `single room with a tall wardrobe stays one live room`() {
+        val tracker = tracker(SpaceScanType.SPACE)
+        var ts = 1_000L
+        var snap = tracker.snapshot()
+        val cameras = listOf(
+            Triple(1.25f, 1.5f, 1.2f),
+            Triple(1.25f, 1.5f, 0.0f),
+            Triple(1.25f, 1.5f, -1.2f)
+        )
+        for ((cx, cy, cz) in cameras) {
+            for (pitch in listOf(-35f, 0f, 35f)) {
+                for (yaw in listOf(0, 90, 180, 270)) {
+                    snap = tracker.addSample(
+                        SpaceTestFixtures.furnishedRoomSample(cx, cy, cz, yaw.toFloat(), pitch, ts)
+                    )
+                    ts += 600L
+                }
+            }
+        }
+        assertTrue("some geometry is captured", snap.floorAreaM2 > 2f)
+        assertEquals("one physical room must not split around furniture: ${snap.rooms.map { it.areaM2 }}", 1, snap.roomCount)
+        assertEquals(1, snap.currentRoomId)
+        assertEquals("Room", snap.currentRoomName)
+        assertTrue("room area=${snap.rooms[0].areaM2}", snap.rooms[0].areaM2 in 10f..16f)
+    }
+
+    @Test
     fun `two rooms joined by a doorway split into separate sections`() {
         val tracker = tracker(SpaceScanType.MULTI_ROOM)
         var ts = 1_000L

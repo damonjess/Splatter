@@ -19,7 +19,8 @@ import kotlin.math.sqrt
  *
  * Unlike the single-room convex hull in RoomPlanBuilder, this builder:
  *  - keeps non-convex outlines (L-shaped rooms and open-plan areas),
- *  - separates rooms at doorways by eroding the observed floor mask,
+ *  - separates rooms only along credible floor-to-ceiling walls and
+ *    doorways, never along furniture, missing floor data or narrow gaps,
  *  - detects doorways/openings from the boundary between room labels,
  *  - detects floor, ceiling, walls and door/window gaps from the mesh itself,
  *  - reports per-room area, width, depth, height, wall length and volume.
@@ -31,7 +32,7 @@ object SpaceLayoutBuilder {
     private const val MAX_CELLS_PER_AXIS = 360
     private const val DOOR_ERODE_M = 0.60f
     private const val MIN_COMPONENT_AREA_M2 = 0.25f
-    private const val MIN_ROOM_AREA_M2 = 0.30f
+    private const val MIN_ROOM_AREA_M2 = SpaceRoomSegmenter.DEFAULT_MIN_ROOM_AREA_M2
     private const val OUTLINE_SIMPLIFY_M = 0.15f
     private const val MAX_DOORWAYS = 24
 
@@ -112,9 +113,16 @@ object SpaceLayoutBuilder {
         val observed = BooleanArray(total)
         val floorObs = BooleanArray(total)
         val objectLow = BooleanArray(total)
-        // Vertical surfaces in door height (0.35..1.45 m) block walking. Wall
-        // above a door is higher, so open doorways stay connected.
-        val barrier = BooleanArray(total)
+        // Solid footprints of tall furniture (for example a wardrobe top).
+        // They are not room seeds even if their sides look wall-like.
+        val objectHigh = BooleanArray(total)
+        // Per-cell height range of vertical surfaces. A wall only counts as a
+        // room divider when it spans from low on the wall to near the ceiling.
+        // Furniture sides can reach low heights, but they do not reach the
+        // ceiling, so they never become room dividers.
+        val vertMinH = FloatArray(total) { Float.POSITIVE_INFINITY }
+        val vertMaxH = FloatArray(total) { Float.NEGATIVE_INFINITY }
+        val vertHits = IntArray(total)
         val outdoor = config.isOutdoor
         val maxBandH = if (outdoor) max(heightM, 3.0f) + 1.5f else heightM + 0.60f
 
@@ -133,18 +141,31 @@ object SpaceLayoutBuilder {
             }
         }
 
-        fun rasterizeProjected(
-            mask: BooleanArray,
-            ax: Float, az: Float, bx: Float, bz: Float, cx: Float, cz: Float
+        fun forEachProjectedCell(
+            ax: Float, az: Float, bx: Float, bz: Float, cx: Float, cz: Float,
+            action: (Int) -> Unit
         ) {
+            fun at(x: Float, z: Float) {
+                val ix = floor((x - originX) / cell).toInt()
+                val iz = floor((z - originZ) / cell).toInt()
+                if (ix in 0 until nx && iz in 0 until nz) action(iz * nx + ix)
+            }
+            fun segment(x0: Float, z0: Float, x1: Float, z1: Float) {
+                val len = hypot((x1 - x0).toDouble(), (z1 - z0).toDouble()).toFloat()
+                val steps = max(1, ceil(len / (cell * 0.6f)).toInt())
+                for (s in 0..steps) {
+                    val t = s.toFloat() / steps
+                    at(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t)
+                }
+            }
             val projArea = abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax)) * 0.5f
             if (projArea < 0.12f * cell * cell) {
                 // Edge-on or tiny triangle: mark along its edges so thin
                 // projected surfaces still get covered.
-                markSegment(mask, ax, az, bx, bz)
-                markSegment(mask, bx, bz, cx, cz)
-                markSegment(mask, cx, cz, ax, az)
-                markAt(mask, (ax + bx + cx) / 3f, (az + bz + cz) / 3f)
+                segment(ax, az, bx, bz)
+                segment(bx, bz, cx, cz)
+                segment(cx, cz, ax, az)
+                at((ax + bx + cx) / 3f, (az + bz + cz) / 3f)
                 return
             }
             val minX = min(ax, min(bx, cx)); val maxX = max(ax, max(bx, cx))
@@ -158,7 +179,7 @@ object SpaceLayoutBuilder {
                 for (ix in ix0..ix1) {
                     val x = originX + (ix + 0.5f) * cell
                     if (pointInTriangle2D(x, z, ax, az, bx, bz, cx, cz)) {
-                        mask[iz * nx + ix] = true
+                        action(iz * nx + ix)
                     }
                 }
             }
@@ -194,25 +215,51 @@ object SpaceLayoutBuilder {
             markAt(observed, (ax + bx + cx) / 3f, (az + bz + cz) / 3f)
 
             if (ny > 0.50f && cyH <= 0.28f) {
-                // Upward horizontal surface near floor height = walkable floor.
-                rasterizeProjected(floorObs, ax, az, bx, bz, cx, cz)
+                // Upward horizontal surface near floor height = floor.
+                forEachProjectedCell(ax, az, bx, bz, cx, cz) { floorObs[it] = true }
             } else if (cyH > 0.25f && cyH <= 1.25f && abs(ny) > 0.62f) {
-                // Horizontal furniture tops / beds keep floor connected for
-                // room segmentation without bridging solid walls.
-                rasterizeProjected(objectLow, ax, az, bx, bz, cx, cz)
+                // Horizontal furniture tops / beds are object surfaces, not
+                // room dividers.
+                forEachProjectedCell(ax, az, bx, bz, cx, cz) { objectLow[it] = true }
+            }
+            if (ny > 0.50f && cyH > 1.25f && cyH < heightM - 0.05f) {
+                forEachProjectedCell(ax, az, bx, bz, cx, cz) { objectHigh[it] = true }
             }
             if (abs(ny) < 0.55f) {
                 val minH = min(ay, min(by, cy)) - floorY
                 val maxH = max(ay, max(by, cy)) - floorY
-                if (maxH > 0.40f && minH < 1.45f) {
-                    markSegment(barrier, ax, az, bx, bz)
-                    markSegment(barrier, bx, bz, cx, cz)
-                    markSegment(barrier, cx, cz, ax, az)
-                    markAt(barrier, (ax + bx + cx) / 3f, (az + bz + cz) / 3f)
+                if (maxH > 0.20f && minH < maxBandH) {
+                    forEachProjectedCell(ax, az, bx, bz, cx, cz) { idx ->
+                        if (minH < vertMinH[idx]) vertMinH[idx] = minH
+                        if (maxH > vertMaxH[idx]) vertMaxH[idx] = maxH
+                        vertHits[idx]++
+                    }
                 }
             }
         }
         val floorObsCells = floorObs.count { it }
+
+        // Credible separating walls reach from low on the wall to near the
+        // ceiling. A doorway header is the wall strip above an opening: it is
+        // high on the wall (not at door height) and also reaches the ceiling.
+        val wallTopReq = max(
+            SpaceRoomSegmenter.WALL_MIN_HEIGHT_M,
+            heightM - SpaceRoomSegmenter.WALL_TOP_BELOW_CEILING_M
+        )
+        val wallSep = BooleanArray(total)
+        val wallHeader = BooleanArray(total)
+        for (i in 0 until total) {
+            if (vertHits[i] == 0) continue
+            val mn = vertMinH[i]
+            val mx = vertMaxH[i]
+            if (mn <= SpaceRoomSegmenter.WALL_BASE_MAX_M && mx >= wallTopReq &&
+                mx - mn >= SpaceRoomSegmenter.WALL_MIN_EXTENT_M
+            ) {
+                wallSep[i] = true
+            } else if (mn >= SpaceRoomSegmenter.WALL_HEADER_MIN_BOTTOM_M && mx >= wallTopReq) {
+                wallHeader[i] = true
+            }
+        }
 
         // ---- footprint mask ----
         val footprint = observed.copyOf()
@@ -228,13 +275,13 @@ object SpaceLayoutBuilder {
         for (i in 0 until total) if (footprint[i]) footprintCells++
         if (footprintCells < 4) return null
 
-        // ---- floor connectivity mask and room segmentation ----
+        // ---- floor mask and wall-supported room segmentation ----
         val floorErodeSteps = max(2, (DOOR_ERODE_M / cell).roundToInt())
-        var floorWalk = BooleanArray(total) { i ->
-            footprint[i] && (floorObs[i] || objectLow[i]) && !barrier[i]
+        val floorWalk = BooleanArray(total) { i ->
+            footprint[i] && (floorObs[i] || objectLow[i]) && !wallSep[i]
         }
-        // Fill enclosed holes only. Closing would bridge solid walls and merge
-        // rooms before the doorway split.
+        // Fill enclosed holes only. Wall cells and exterior gaps stay empty so
+        // room boundaries and openings still follow the real walls.
         SpaceGrid.fillHoles(floorWalk, nx, nz)
         var floorWalkCells = 0
         for (i in 0 until total) {
@@ -247,7 +294,20 @@ object SpaceLayoutBuilder {
         if (!config.segmentRooms || !enoughFloor) {
             roomGrid = IntArray(total) { if (footprint[it]) 1 else 0 }
         } else {
-            roomGrid = segmentRooms(floorWalk, footprint, nx, nz, cell, floorErodeSteps, config.maxRooms)
+            val evidence = BooleanArray(total) { wallSep[it] || wallHeader[it] }
+            roomGrid = SpaceRoomSegmenter.segment(
+                footprint = footprint,
+                wall = wallSep,
+                nx = nx,
+                nz = nz,
+                cell = cell,
+                erodeSteps = floorErodeSteps,
+                maxRooms = config.maxRooms,
+                evidence = evidence,
+                excluded = objectHigh,
+                observedFloor = floorObs,
+                minRoomAreaM2 = MIN_ROOM_AREA_M2
+            ).labels
         }
 
         // Renumber left-to-right.
@@ -622,106 +682,6 @@ object SpaceLayoutBuilder {
         val top = ys[(ys.size * 0.98f).toInt().coerceIn(0, ys.size - 1)]
         val h = (top - floorY).let { if (it in 1.7f..5.5f) it else 2.4f }
         return CeilingEstimate(h, detected = false, fromPlane = false)
-    }
-
-    // ---- room segmentation ----
-
-    private fun segmentRooms(
-        floorWalk: BooleanArray,
-        footprint: BooleanArray,
-        nx: Int,
-        nz: Int,
-        cell: Float,
-        erodeSteps: Int,
-        maxRooms: Int
-    ): IntArray {
-        val total = nx * nz
-        val cores = floorWalk.copyOf()
-        SpaceGrid.erode(cores, nx, nz, erodeSteps, eight = false)
-        val (coreLabels, coreSizes) = SpaceGrid.labelComponents(cores, nx, nz, eight = false)
-        val (floorComp, floorSizes) = SpaceGrid.labelComponents(floorWalk, nx, nz, eight = true)
-
-        val minCoreCells = 3
-        val seeds = IntArray(total)
-        var nextSeed = 1
-        val kept = IntArray(coreSizes.size)
-        for (cl in 1 until coreSizes.size) {
-            if (coreSizes[cl] >= minCoreCells) kept[cl] = nextSeed++
-        }
-        val handled = BooleanArray(floorSizes.size)
-        for (i in 0 until total) {
-            val cl = coreLabels[i]
-            if (cl != 0 && kept[cl] != 0) {
-                seeds[i] = kept[cl]
-                handled[floorComp[i]] = true
-            }
-        }
-        // Floor components too narrow for a surviving core get a central seed.
-        for (fc in 1 until floorSizes.size) {
-            if (handled[fc]) continue
-            var sx = 0.0
-            var sz = 0.0
-            var count = 0
-            for (i in 0 until total) {
-                if (floorComp[i] == fc) {
-                    sx += i % nx
-                    sz += i / nx
-                    count++
-                }
-            }
-            if (count == 0) continue
-            val cx = sx / count
-            val cz = sz / count
-            var best = -1
-            var bestD = Double.MAX_VALUE
-            for (i in 0 until total) {
-                if (floorComp[i] == fc) {
-                    val dx = (i % nx) - cx
-                    val dz = (i / nx) - cz
-                    val d = dx * dx + dz * dz
-                    if (d < bestD) {
-                        bestD = d
-                        best = i
-                    }
-                }
-            }
-            if (best >= 0) seeds[best] = nextSeed++
-        }
-
-        val walkLabels = seeds.copyOf()
-        SpaceGrid.floodFillLabels(walkLabels, floorWalk, nx, nz)
-        var seedCount = nextSeed - 1
-        if (seedCount > maxRooms) {
-            val counts = IntArray(seedCount + 1)
-            for (i in 0 until total) {
-                val l = walkLabels[i]
-                if (l in 1..seedCount) counts[l]++
-            }
-            val keepLargest = BooleanArray(seedCount + 1)
-            val order = (1..seedCount).sortedByDescending { counts[it] }
-            for (k in 0 until min(maxRooms, order.size)) keepLargest[order[k]] = true
-            val remap = IntArray(seedCount + 1)
-            var newCount = 0
-            for (l in 1..seedCount) if (keepLargest[l]) remap[l] = ++newCount
-            val limitedSeeds = IntArray(total)
-            for (i in 0 until total) {
-                val nl = remap[walkLabels[i]]
-                if (nl != 0) limitedSeeds[i] = nl
-            }
-            val refilled = limitedSeeds.copyOf()
-            SpaceGrid.floodFillLabels(refilled, floorWalk, nx, nz)
-            for (i in 0 until total) walkLabels[i] = refilled[i]
-            seedCount = newCount
-        }
-
-        // Expand room labels over walls and furniture so each footprint cell
-        // belongs to one room; label boundaries then mark doorway lines.
-        val roomGrid = walkLabels.copyOf()
-        SpaceGrid.floodFillLabels(roomGrid, footprint, nx, nz)
-        for (i in 0 until total) {
-            if (!footprint[i]) roomGrid[i] = 0
-        }
-        return roomGrid
     }
 
     // ---- boundary tracing and geometry ----

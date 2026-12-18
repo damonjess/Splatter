@@ -105,6 +105,31 @@ object SpaceTestFixtures {
         )
     }
 
+    /** 3.6 x 3.6 m room with a 2.25 m tall wardrobe attached to the left wall. */
+    private fun furnishedRoomWorld(): RayWorld {
+        val x0 = -1.8f; val x1 = 1.8f
+        val z0 = -1.8f; val z1 = 1.8f
+        val y0 = 0f; val y1 = 2.4f
+        val wx0 = -1.8f; val wx1 = 0.8f
+        val wz0 = -0.3f; val wz1 = 0.3f
+        val wy1 = 2.25f
+        return PlaneWorld(
+            listOf(
+                PlaneHit(1, y0) { x, _, z -> x in x0..x1 && z in z0..z1 },
+                PlaneHit(1, y1) { x, _, z -> x in x0..x1 && z in z0..z1 },
+                PlaneHit(0, x0) { _, y, z -> y in y0..y1 && z in z0..z1 },
+                PlaneHit(0, x1) { _, y, z -> y in y0..y1 && z in z0..z1 },
+                PlaneHit(2, z0) { x, y, _ -> y in y0..y1 && x in x0..x1 },
+                PlaneHit(2, z1) { x, y, _ -> y in y0..y1 && x in x0..x1 },
+                // Solid wardrobe: top and three exposed sides.
+                PlaneHit(1, wy1) { x, _, z -> x in wx0..wx1 && z in wz0..wz1 },
+                PlaneHit(0, wx1) { _, y, z -> y in y0..wy1 && z in wz0..wz1 },
+                PlaneHit(2, wz0) { x, y, _ -> y in y0..wy1 && x in wx0..wx1 },
+                PlaneHit(2, wz1) { x, y, _ -> y in y0..wy1 && x in wx0..wx1 }
+            )
+        )
+    }
+
     private fun sampleForWorld(
         world: RayWorld,
         camX: Float, camY: Float, camZ: Float,
@@ -164,6 +189,18 @@ object SpaceTestFixtures {
         ceilingYHint: Float? = 2.4f
     ): SpaceDepthSample {
         val world = boxWorld(-2f, 2f, -1.5f, 1.5f, 0f, 2.4f)
+        return sampleForWorld(world, camX, camY, camZ, yawDeg, pitchDeg, timestampMs, floorYHint, ceilingYHint)
+    }
+
+    /** One 3.6 x 3.6 x 2.4 m room with a near-spanning 2.25 m tall wardrobe. */
+    fun furnishedRoomSample(
+        camX: Float, camY: Float, camZ: Float,
+        yawDeg: Float, pitchDeg: Float,
+        timestampMs: Long,
+        floorYHint: Float? = 0f,
+        ceilingYHint: Float? = 2.4f
+    ): SpaceDepthSample {
+        val world = furnishedRoomWorld()
         return sampleForWorld(world, camX, camY, camZ, yawDeg, pitchDeg, timestampMs, floorYHint, ceilingYHint)
     }
 
@@ -342,6 +379,378 @@ object SpaceTestFixtures {
         acc.wall(0f, -2f, 0f, -0.5f, floorY, ceilY)
         acc.wall(0f, 0.5f, 0f, 2f, floorY, ceilY)
         acc.wall(0f, -0.5f, 0f, 0.5f, 2.1f, ceilY)
+        return acc.build()
+    }
+
+    /**
+     * Two rooms with a 1.0 m doorway, but the wall header above the doorway
+     * was not captured. The remaining tall wall on both sides still proves
+     * that the rooms are separate.
+     */
+    fun twoRoomWithoutHeaderMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        addFloorGrid(acc, -4f, -0.1f, -2f, 2f, floorY)
+        addFloorGrid(acc, 0.1f, 4f, -2f, 2f, floorY)
+        addFloorGrid(acc, -0.1f, 0.1f, -0.5f, 0.5f, floorY, step = 0.1f)
+        addCeilingGrid(acc, -4f, -0.1f, -2f, 2f, ceilY)
+        addCeilingGrid(acc, 0.1f, 4f, -2f, 2f, ceilY)
+        addCeilingGrid(acc, -0.1f, 0.1f, -0.5f, 0.5f, ceilY, step = 0.1f)
+        addBoxWalls(acc, -4f, 4f, -2f, 2f, floorY, ceilY)
+        acc.wall(0f, -2f, 0f, -0.5f, floorY, ceilY)
+        acc.wall(0f, 0.5f, 0f, 2f, floorY, ceilY)
+        return acc.build()
+    }
+
+    private data class Cutout(val x0: Float, val x1: Float, val z0: Float, val z1: Float)
+
+    private fun addFloorWithCutouts(
+        acc: MeshAcc,
+        x0: Float, x1: Float, z0: Float, z1: Float, y: Float,
+        cutouts: List<Cutout> = emptyList(),
+        step: Float = 0.2f
+    ) {
+        val nx = maxOf(1, ceil((x1 - x0) / step).toInt())
+        val nz = maxOf(1, ceil((z1 - z0) / step).toInt())
+        for (ix in 0 until nx) {
+            val ax = x0 + (x1 - x0) * ix / nx
+            val bx = x0 + (x1 - x0) * (ix + 1) / nx
+            for (iz in 0 until nz) {
+                val az = z0 + (z1 - z0) * iz / nz
+                val bz = z0 + (z1 - z0) * (iz + 1) / nz
+                val mx = (ax + bx) * 0.5f
+                val mz = (az + bz) * 0.5f
+                if (cutouts.any { mx in it.x0..it.x1 && mz in it.z0..it.z1 }) continue
+                acc.floorQuad(ax, bx, az, bz, y)
+            }
+        }
+    }
+
+    /** Closed furniture box: four vertical sides plus a top, with no floor underneath. */
+    private fun addFurnitureBox(
+        acc: MeshAcc,
+        x0: Float, x1: Float, z0: Float, z1: Float, y0: Float, y1: Float
+    ) {
+        acc.wall(x0, z0, x0, z1, y0, y1)
+        acc.wall(x1, z0, x1, z1, y0, y1)
+        acc.wall(x0, z0, x1, z0, y0, y1)
+        acc.wall(x0, z1, x1, z1, y0, y1)
+        acc.floorQuad(x0, x1, z0, z1, y1)
+    }
+
+    private fun addWallWithGaps(
+        acc: MeshAcc,
+        x0: Float, z0: Float, x1: Float, z1: Float,
+        y0: Float, y1: Float,
+        gaps: List<ClosedFloatingPointRange<Float>> = emptyList(),
+        headerY: Float? = null
+    ) {
+        val len = kotlin.math.hypot((x1 - x0).toDouble(), (z1 - z0).toDouble()).toFloat()
+        if (len <= 1e-5f) return
+        val dx = (x1 - x0) / len
+        val dz = (z1 - z0) / len
+        var cursor = 0f
+        val sorted = gaps.sortedBy { it.start }
+        for (gap in sorted) {
+            val start = gap.start.coerceIn(0f, len)
+            val end = gap.endInclusive.coerceIn(0f, len)
+            if (start > cursor + 1e-4f) {
+                acc.wall(
+                    x0 + dx * cursor, z0 + dz * cursor,
+                    x0 + dx * start, z0 + dz * start,
+                    y0, y1
+                )
+            }
+            if (headerY != null && end > start) {
+                acc.wall(
+                    x0 + dx * start, z0 + dz * start,
+                    x0 + dx * end, z0 + dz * end,
+                    headerY, y1
+                )
+            }
+            cursor = maxOf(cursor, end)
+        }
+        if (cursor < len - 1e-4f) {
+            acc.wall(
+                x0 + dx * cursor, z0 + dz * cursor,
+                x1, z1, y0, y1
+            )
+        }
+    }
+
+    /**
+     * One open rectangular room with several pieces of furniture, including a
+     * large wardrobe, a sofa, a table and a bed. Floor tiles under the solid
+     * furniture are missing, as they are in a real depth capture.
+     */
+    fun furnishedRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val x0 = -2.6f; val x1 = 2.6f
+        val z0 = -2.2f; val z1 = 2.2f
+        val floorY = 0f; val ceilY = 2.4f
+        val furniture = listOf(
+            // Wardrobe along the left wall, leaving a narrow gap to the right wall.
+            Cutout(-2.6f, 0.7f, -0.35f, 0.35f),
+            // Bed against the right wall in the upper half.
+            Cutout(0.6f, 2.6f, 0.65f, 2.15f),
+            // Sofa against the lower wall.
+            Cutout(-1.9f, 0.7f, -2.2f, -1.4f),
+            // Dining table in the lower half.
+            Cutout(-0.7f, 0.5f, -1.1f, -0.2f)
+        )
+        addFloorWithCutouts(acc, x0, x1, z0, z1, floorY, cutouts = furniture)
+        addCeilingGrid(acc, x0, x1, z0, z1, ceilY)
+        addBoxWalls(acc, x0, x1, z0, z1, floorY, ceilY)
+        // Wardrobe (tall, solid).
+        addFurnitureBox(acc, -2.6f, 0.7f, -0.35f, 0.35f, floorY, 2.05f)
+        // Bed (low horizontal top).
+        addFurnitureBox(acc, 0.6f, 2.6f, 0.65f, 2.15f, floorY, 0.55f)
+        // Sofa.
+        addFurnitureBox(acc, -1.9f, 0.7f, -2.2f, -1.4f, floorY, 0.85f)
+        // Dining table with a top below the object height band.
+        addFurnitureBox(acc, -0.7f, 0.5f, -1.1f, -0.2f, floorY, 0.76f)
+        return acc.build()
+    }
+
+    /**
+     * One open room with missing floor strips and damaged or noisy walls.
+     * The gaps and noise are capture artefacts, not room dividers.
+     */
+    fun noisyMissingDataRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val x0 = -2.5f; val x1 = 2.5f
+        val z0 = -2.0f; val z1 = 2.0f
+        val floorY = 0f; val ceilY = 2.4f
+        // Missing floor strips run across the room, like low-texture or
+        // reflective floor patches with no depth return.
+        val holes = listOf(
+            Cutout(0.75f, 1.25f, z0 - 0.1f, z1 + 0.1f),
+            Cutout(x0 - 0.1f, x1 + 0.1f, -0.25f, 0.25f)
+        )
+        addFloorWithCutouts(acc, x0, x1, z0, z1, floorY, cutouts = holes)
+        addCeilingGrid(acc, x0, x1, z0, z1, ceilY)
+        // Outer walls with a few missing panels and noise gaps.
+        addWallWithGaps(
+            acc, x0, z0, x0, z1, floorY, ceilY,
+            gaps = listOf(0.8f..1.15f, 2.7f..3.1f)
+        )
+        addWallWithGaps(
+            acc, x1, z0, x1, z1, floorY, ceilY,
+            gaps = listOf(1.6f..1.95f)
+        )
+        addWallWithGaps(
+            acc, x0, z0, x1, z0, floorY, ceilY,
+            gaps = listOf(1.2f..1.6f)
+        )
+        addWallWithGaps(
+            acc, x0, z1, x1, z1, floorY, ceilY,
+            gaps = listOf(2.0f..2.35f, 3.6f..3.9f)
+        )
+        // Noisy depth spikes: short vertical faces in the middle of the room
+        // at heights that look like walls to a simple height filter.
+        acc.wall(0.4f, -1.4f, 0.4f, -0.9f, floorY + 0.15f, 0.62f)
+        acc.wall(0.4f, -1.4f, 0.4f, -0.9f, 1.3f, 1.55f)
+        acc.wall(-1.6f, 0.8f, -1.1f, 0.8f, 0.95f, 1.25f)
+        acc.wall(1.5f, 0.8f, 1.5f, 1.2f, 0.15f, 0.5f)
+        acc.wall(1.5f, 1.05f, 1.5f, 1.35f, 1.2f, 1.5f)
+        // A short hanging depth island high above the floor (not a wall).
+        addFurnitureBox(acc, 1.4f, 1.75f, -1.4f, -1.05f, 1.55f, 1.75f)
+        return acc.build()
+    }
+
+    /** One open L-shaped room with a 1.0 m neck, no doorway header. */
+    fun narrowWingRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        // Main rectangle x -2.2..2.2, z -2.0..0.6; wing x -1.6..-0.6, z 0.6..2.8.
+        addFloorGrid(acc, -2.2f, 2.2f, -2.0f, 0.6f, floorY)
+        addFloorGrid(acc, -1.6f, -0.6f, 0.6f, 2.8f, floorY)
+        addCeilingGrid(acc, -2.2f, 2.2f, -2.0f, 0.6f, ceilY)
+        addCeilingGrid(acc, -1.6f, -0.6f, 0.6f, 2.8f, ceilY)
+        // Outline of the L polygon.
+        acc.wall(-2.2f, -2.0f, 2.2f, -2.0f, floorY, ceilY)
+        acc.wall(2.2f, -2.0f, 2.2f, 0.6f, floorY, ceilY)
+        acc.wall(2.2f, 0.6f, -0.6f, 0.6f, floorY, ceilY)
+        acc.wall(-0.6f, 0.6f, -0.6f, 2.8f, floorY, ceilY)
+        acc.wall(-0.6f, 2.8f, -1.6f, 2.8f, floorY, ceilY)
+        acc.wall(-1.6f, 2.8f, -1.6f, 0.6f, floorY, ceilY)
+        acc.wall(-1.6f, 0.6f, -2.2f, 0.6f, floorY, ceilY)
+        acc.wall(-2.2f, 0.6f, -2.2f, -2.0f, floorY, ceilY)
+        return acc.build()
+    }
+
+    /**
+     * One irregular open room made of two wide lobes joined by a 1.0 m neck.
+     * There is no dividing wall or doorway header across the neck.
+     */
+    fun dumbbellRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        addFloorGrid(acc, -3.5f, -0.5f, -2f, 2f, floorY)
+        addFloorGrid(acc, 0.5f, 3.5f, -2f, 2f, floorY)
+        addFloorGrid(acc, -0.5f, 0.5f, -0.5f, 0.5f, floorY, step = 0.1f)
+        addCeilingGrid(acc, -3.5f, -0.5f, -2f, 2f, ceilY)
+        addCeilingGrid(acc, 0.5f, 3.5f, -2f, 2f, ceilY)
+        addCeilingGrid(acc, -0.5f, 0.5f, -0.5f, 0.5f, ceilY, step = 0.1f)
+        acc.wall(-3.5f, -2f, -0.5f, -2f, floorY, ceilY)
+        acc.wall(-0.5f, -2f, -0.5f, -0.5f, floorY, ceilY)
+        acc.wall(-0.5f, -0.5f, 0.5f, -0.5f, floorY, ceilY)
+        acc.wall(0.5f, -0.5f, 0.5f, -2f, floorY, ceilY)
+        acc.wall(0.5f, -2f, 3.5f, -2f, floorY, ceilY)
+        acc.wall(3.5f, -2f, 3.5f, 2f, floorY, ceilY)
+        acc.wall(3.5f, 2f, 0.5f, 2f, floorY, ceilY)
+        acc.wall(0.5f, 2f, 0.5f, 0.5f, floorY, ceilY)
+        acc.wall(0.5f, 0.5f, -0.5f, 0.5f, floorY, ceilY)
+        acc.wall(-0.5f, 0.5f, -0.5f, 2f, floorY, ceilY)
+        acc.wall(-0.5f, 2f, -3.5f, 2f, floorY, ceilY)
+        acc.wall(-3.5f, 2f, -3.5f, -2f, floorY, ceilY)
+        return acc.build()
+    }
+
+    /**
+     * One room with a tall (2.25 m) wardrobe attached to the left wall. It
+     * leaves a 1.0 m gap to the right wall, but it is furniture, not a wall.
+     */
+    fun nearSpanningWardrobeRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        val x0 = -1.8f; val x1 = 1.8f
+        val z0 = -1.8f; val z1 = 1.8f
+        addFloorWithCutouts(
+            acc, x0, x1, z0, z1, floorY,
+            cutouts = listOf(Cutout(x0, 0.8f, -0.3f, 0.3f))
+        )
+        addCeilingGrid(acc, x0, x1, z0, z1, ceilY)
+        addBoxWalls(acc, x0, x1, z0, z1, floorY, ceilY)
+        addFurnitureBox(acc, x0, 0.8f, -0.3f, 0.3f, floorY, 2.25f)
+        return acc.build()
+    }
+
+    /** One room whose outer walls have three open doorways (no adjoining floors). */
+    fun oneRoomMultipleDoorwaysMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val x0 = -2.5f; val x1 = 2.5f
+        val z0 = -2.0f; val z1 = 2.0f
+        val floorY = 0f; val ceilY = 2.4f
+        addFloorGrid(acc, x0, x1, z0, z1, floorY)
+        addCeilingGrid(acc, x0, x1, z0, z1, ceilY)
+        // Three 0.9 m doorways on different walls, each with a header above.
+        addWallWithGaps(acc, x0, z0, x1, z0, floorY, ceilY, gaps = listOf(2.0f..2.9f), headerY = 2.05f)
+        addWallWithGaps(acc, x1, z0, x1, z1, floorY, ceilY, gaps = listOf(1.5f..2.4f), headerY = 2.05f)
+        addWallWithGaps(acc, x0, z1, x1, z1, floorY, ceilY, gaps = listOf(1.1f..2.0f), headerY = 2.05f)
+        acc.wall(x0, z0, x0, z1, floorY, ceilY)
+        return acc.build()
+    }
+
+    /**
+     * Two 4 x 4 m rooms joined by a 1.0 m doorway. The shared wall was only
+     * captured to 1.85 m height (the top 0.55 m is missing), so the remaining
+     * wall must still separate the rooms.
+     */
+    fun twoRoomLowSharedWallMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        val sharedTop = 1.85f
+        addFloorGrid(acc, -4f, -0.1f, -2f, 2f, floorY)
+        addFloorGrid(acc, 0.1f, 4f, -2f, 2f, floorY)
+        addFloorGrid(acc, -0.1f, 0.1f, -0.5f, 0.5f, floorY, step = 0.1f)
+        addCeilingGrid(acc, -4f, -0.1f, -2f, 2f, ceilY)
+        addCeilingGrid(acc, 0.1f, 4f, -2f, 2f, ceilY)
+        addCeilingGrid(acc, -0.1f, 0.1f, -0.5f, 0.5f, ceilY, step = 0.1f)
+        addBoxWalls(acc, -4f, 4f, -2f, 2f, floorY, ceilY)
+        acc.wall(0f, -2f, 0f, -0.5f, floorY, sharedTop)
+        acc.wall(0f, 0.5f, 0f, 2f, floorY, sharedTop)
+        return acc.build()
+    }
+
+    /** Three 3.5 x 4.0 m rooms in a row, joined by two 1.0 m doorways. */
+    fun threeRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        val zMin = -2f; val zMax = 2f
+        val wallsX = listOf(-5.25f, -1.75f, 1.75f, 5.25f)
+        for (i in 0 until 3) {
+            val rx0 = wallsX[i] + 0.1f
+            val rx1 = wallsX[i + 1] - 0.1f
+            addFloorGrid(acc, rx0, rx1, zMin, zMax, floorY)
+            addCeilingGrid(acc, rx0, rx1, zMin, zMax, ceilY)
+        }
+        for (wallX in listOf(-1.75f, 1.75f)) {
+            addFloorGrid(acc, wallX - 0.1f, wallX + 0.1f, -0.5f, 0.5f, floorY, step = 0.1f)
+            addCeilingGrid(acc, wallX - 0.1f, wallX + 0.1f, -0.5f, 0.5f, ceilY, step = 0.1f)
+        }
+        addBoxWalls(acc, -5.25f, 5.25f, zMin, zMax, floorY, ceilY)
+        for (wallX in listOf(-1.75f, 1.75f)) {
+            addWallWithGaps(
+                acc, wallX, zMin, wallX, zMax, floorY, ceilY,
+                gaps = listOf(1.5f..2.5f), headerY = 2.1f
+            )
+        }
+        return acc.build()
+    }
+
+    /** A small 0.8 x 0.8 m captured island away from the main room. */
+    fun roomWithSmallDetachedFragmentMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        addFloorGrid(acc, -2.5f, 2.5f, -2.0f, 2.0f, floorY)
+        addCeilingGrid(acc, -2.5f, 2.5f, -2.0f, 2.0f, ceilY)
+        addBoxWalls(acc, -2.5f, 2.5f, -2.0f, 2.0f, floorY, ceilY)
+        // Detached fragment: 0.8 x 0.8 m floor with a low wall, 4 m away.
+        addFloorGrid(acc, 6.0f, 6.8f, 0.0f, 0.8f, floorY)
+        acc.wall(6.0f, 0.0f, 6.8f, 0.0f, floorY, 0.9f)
+        return acc.build()
+    }
+
+    /**
+     * Two connected rooms. The second room has furniture and a missing floor
+     * strip, so capture noise must not change the room count.
+     */
+    fun furnishedTwoRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        val zMin = -2f; val zMax = 2f
+        // Room 1: x -4..-0.1. Room 2: x 0.1..4, with a floor gap strip.
+        addFloorGrid(acc, -4f, -0.1f, zMin, zMax, floorY)
+        addFloorWithCutouts(
+            acc, 0.1f, 4f, zMin, zMax, floorY,
+            cutouts = listOf(Cutout(1.35f, 1.85f, zMin - 0.1f, zMax + 0.1f))
+        )
+        addFloorGrid(acc, -0.1f, 0.1f, -0.5f, 0.5f, floorY, step = 0.1f)
+        addCeilingGrid(acc, -4f, -0.1f, zMin, zMax, ceilY)
+        addCeilingGrid(acc, 0.1f, 4f, zMin, zMax, ceilY)
+        addCeilingGrid(acc, -0.1f, 0.1f, -0.5f, 0.5f, ceilY, step = 0.1f)
+        addBoxWalls(acc, -4f, 4f, zMin, zMax, floorY, ceilY)
+        addWallWithGaps(
+            acc, 0f, zMin, 0f, zMax, floorY, ceilY,
+            gaps = listOf(1.5f..2.5f), headerY = 2.1f
+        )
+        // Wardrobe and sofa in room 2 must not split it into extra rooms.
+        addFurnitureBox(acc, 0.6f, 1.25f, 0.7f, 1.9f, floorY, 2.0f)
+        addFurnitureBox(acc, 2.2f, 3.6f, -1.9f, -1.0f, floorY, 0.8f)
+        return acc.build()
+    }
+
+    /**
+     * One room whose floor and walls are captured in two passes with a small
+     * 0.25 m tracking shift, creating an overlap seam in the mesh.
+     */
+    fun driftSeamRoomMesh(): TriangleMesh {
+        val acc = MeshAcc()
+        val floorY = 0f; val ceilY = 2.4f
+        val x0 = -2.5f; val x1 = 2.5f
+        val z0 = -2f; val z1 = 2f
+        // Main floor up to x = 0.6.
+        addFloorGrid(acc, x0, 0.6f, z0, z1, floorY)
+        addCeilingGrid(acc, x0, x1, z0, z1, ceilY)
+        addBoxWalls(acc, x0, x1, z0, z1, floorY, ceilY)
+        // Later pass shifted 0.25 m in x and duplicated, plus a small gap.
+        addFloorGrid(acc, 0.95f, x1, z0, z1, floorY)
+        addFloorGrid(acc, 0.6f, 0.95f, z0, z1, floorY + 0.03f)
+        // Drifted wall piece inside the room (artefact of the shift). It is
+        // almost room-wide, leaving only 0.55 m gaps at the top and bottom
+        // walls, so a floor-erosion-only segmenter splits the room in two.
+        acc.wall(0.72f, -1.45f, 0.72f, 1.45f, floorY, ceilY)
         return acc.build()
     }
 }

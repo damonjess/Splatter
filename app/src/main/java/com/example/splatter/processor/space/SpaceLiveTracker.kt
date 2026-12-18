@@ -143,7 +143,7 @@ data class SpaceLiveSnapshot(
  * Consumes small samples of ARCore depth at a throttled rate and maintains:
  *  - a bounded ring buffer of world-space points for the live camera overlay,
  *  - a top-down footprint, floor, wall, ceiling and object grid,
- *  - doorway-aware room sections from morphological floor segmentation,
+ *  - doorway-aware room sections from wall-supported floor segmentation,
  *  - coverage, surface indicators and a non-blocking "ready" hint.
  *
  * Pure Kotlin and independent of Android, so synthetic room views test it on
@@ -166,9 +166,14 @@ class SpaceLiveTracker(
     private val wallHit = BooleanArray(total)
     private val ceilHit = BooleanArray(total)
     private val objectHit = BooleanArray(total)
-    // Wall cells in door height (0.35..1.45 m). These block walking, while
-    // wall above a doorway does not, so open doors stay connected.
-    private val barrierHit = BooleanArray(total)
+    // Horizontal tops of tall furniture (below the ceiling). They are not
+    // room seeds, so a near-ceiling wardrobe cannot become its own room.
+    private val objectHighHit = BooleanArray(total)
+    // Wall points seen low on a wall and near the ceiling. Only a cell with
+    // both can separate rooms; furniture sides and noisy fragments do not
+    // reach the ceiling and stay out of the separator mask.
+    private val wallLowHit = BooleanArray(total)
+    private val wallTopHit = BooleanArray(total)
     private val footprint = BooleanArray(total)
     private val frontier = BooleanArray(total)
     private val gap = BooleanArray(total)
@@ -215,7 +220,7 @@ class SpaceLiveTracker(
         private const val CLASS_WALL: Byte = 2
         private const val CLASS_CEILING: Byte = 3
         private const val CLASS_OBJECT: Byte = 4
-        private const val MIN_LIVE_ROOM_AREA_M2 = 0.35f
+        private const val MIN_LIVE_ROOM_AREA_M2 = SpaceRoomSegmenter.DEFAULT_MIN_ROOM_AREA_M2
 
         private const val COLOR_FLOOR_R = 0.36f
         private const val COLOR_FLOOR_G = 0.92f
@@ -257,6 +262,10 @@ class SpaceLiveTracker(
         val maxD = config.maxDepthMeters
         val ceilingEnabled = config.ceilingEnabledForCoverage
         val defaultCeilHeight = (ceilingY - floorY).coerceIn(1.8f, 6f)
+        val wallTopReq = max(
+            SpaceRoomSegmenter.WALL_MIN_HEIGHT_M,
+            defaultCeilHeight - SpaceRoomSegmenter.WALL_TOP_BELOW_CEILING_M
+        )
 
         // Histogram of points below the camera (5 cm bins over 3 m) for a
         // floor estimate when ARCore has not yet found a floor plane.
@@ -319,7 +328,12 @@ class SpaceLiveTracker(
                         if (cellIdx >= 0) {
                             wallHit[cellIdx] = true
                             val hRel = wy - floorY
-                            if (hRel in 0.35f..1.45f) barrierHit[cellIdx] = true
+                            if (hRel <= SpaceRoomSegmenter.WALL_BASE_MAX_M && hRel > -0.55f) {
+                                wallLowHit[cellIdx] = true
+                            }
+                            if (hRel >= wallTopReq) {
+                                wallTopHit[cellIdx] = true
+                            }
                         }
                         addLivePoint(wx, wy, wz, COLOR_WALL_R, COLOR_WALL_G, COLOR_WALL_B)
                     }
@@ -330,7 +344,15 @@ class SpaceLiveTracker(
                         addLivePoint(wx, wy, wz, COLOR_CEIL_R, COLOR_CEIL_G, COLOR_CEIL_B)
                     }
                     CLASS_OBJECT -> {
-                        if (cellIdx >= 0) objectHit[cellIdx] = true
+                        if (cellIdx >= 0) {
+                            objectHit[cellIdx] = true
+                            if (ceilingEnabled && ceilingKnown && nyAbs != null &&
+                                nyAbs > 0.60f && hRel > 1.25f &&
+                                hRel < defaultCeilHeight - 0.12f
+                            ) {
+                                objectHighHit[cellIdx] = true
+                            }
+                        }
                         addLivePoint(wx, wy, wz, COLOR_OBJ_R, COLOR_OBJ_G, COLOR_OBJ_B)
                     }
                 }
@@ -706,128 +728,51 @@ class SpaceLiveTracker(
             return
         }
 
-        // Walkable floor mask: observed floor or objects sitting on the floor,
-        // not wall points. This stays connected through open doorways only.
-        // Walkable floor excludes low wall barriers, so solid walls split
-        // rooms while open doorways connect them. Fill enclosed holes only;
-        // closing would bridge solid walls and erase doorways.
-        val floorWalk = BooleanArray(total) { i ->
-            footprint[i] && (floorHit[i] || objectHit[i]) && !barrierHit[i]
-        }
-        SpaceGrid.fillHoles(floorWalk, n, n)
-        // Keep only floor connected to the observed footprint.
-        for (i in 0 until total) if (!footprint[i]) floorWalk[i] = false
-
-        // Erode to break narrow doorways, leaving a core in each room.
-        val cores = floorWalk.copyOf()
-        SpaceGrid.erode(cores, n, n, erodeSteps, eight = false)
-
-        val (coreLabels, coreSizes) = SpaceGrid.labelComponents(cores, n, n, eight = false)
-        val (floorComp, floorSizes) = SpaceGrid.labelComponents(floorWalk, n, n, eight = true)
-
-        // Seed labels: keep cores with at least 2 cells; for narrow floor
-        // components whose core vanished, seed a central cell afterwards.
-        val seeds = IntArray(total)
-        var nextSeed = 1
-        val keptCoreLabel = IntArray(coreSizes.size)
-        for (cl in 1 until coreSizes.size) {
-            if (coreSizes[cl] >= 2) keptCoreLabel[cl] = nextSeed++
-        }
-        val handledComponents = BooleanArray(floorSizes.size)
-        for (i in 0 until total) {
-            val cl = coreLabels[i]
-            if (cl != 0 && keptCoreLabel[cl] != 0) {
-                seeds[i] = keptCoreLabel[cl]
-                handledComponents[floorComp[i]] = true
-            }
-        }
-        for (fc in 1 until floorSizes.size) {
-            if (handledComponents[fc]) continue
-            // Pick the floor cell closest to this component's centroid.
-            var sx = 0.0
-            var sz = 0.0
-            var count = 0
-            for (i in 0 until total) {
-                if (floorComp[i] == fc) {
-                    sx += (i % n).toDouble()
-                    sz += (i / n).toDouble()
-                    count++
-                }
-            }
-            if (count == 0) continue
-            val cx = sx / count
-            val cz = sz / count
-            var best = -1
-            var bestD = Double.MAX_VALUE
-            for (i in 0 until total) {
-                if (floorComp[i] == fc) {
-                    val dx = (i % n) - cx
-                    val dz = (i / n) - cz
-                    val d = dx * dx + dz * dz
-                    if (d < bestD) {
-                        bestD = d
-                        best = i
-                    }
-                }
-            }
-            if (best >= 0) seeds[best] = nextSeed++
-        }
-
-        val walkLabels = seeds.copyOf()
-        SpaceGrid.floodFillLabels(walkLabels, floorWalk, n, n)
-
-        // Limit room count by merging the smallest rooms away, then refill.
-        var seedCount = nextSeed - 1
-        if (seedCount > config.maxRooms) {
-            val counts = IntArray(seedCount + 1)
-            for (i in 0 until total) {
-                val l = walkLabels[i]
-                if (l in 1..seedCount) counts[l]++
-            }
-            val keep = BooleanArray(seedCount + 1)
-            val order = (1..seedCount).sortedByDescending { counts[it] }
-            for (k in 0 until config.maxRooms) keep[order[k]] = true
-            val remap = IntArray(seedCount + 1)
-            var newCount = 0
-            for (l in 1..seedCount) if (keep[l]) remap[l] = ++newCount
-            val limitedSeeds = IntArray(total)
-            for (i in 0 until total) {
-                val nl = remap[walkLabels[i]]
-                if (nl != 0) limitedSeeds[i] = nl
-            }
-            val refilled = limitedSeeds.copyOf()
-            SpaceGrid.floodFillLabels(refilled, floorWalk, n, n)
-            for (i in 0 until total) walkLabels[i] = refilled[i]
-            seedCount = newCount
-        }
-
-        // Expand room labels across walls / furniture to the whole footprint.
-        val roomGrid = IntArray(total) { walkLabels[it] }
-        SpaceGrid.floodFillLabels(roomGrid, footprint, n, n)
+        // Credible separating walls: seen both low on the wall and near the
+        // ceiling. Their cells are removed from free space before room seeds
+        // are eroded. Top-only cells are doorway headers and act as evidence.
+        val wallSep = BooleanArray(total) { i -> wallLowHit[i] && wallTopHit[i] }
+        val evidence = BooleanArray(total) { i -> wallTopHit[i] }
+        val segment = SpaceRoomSegmenter.segment(
+            footprint = footprint,
+            wall = wallSep,
+            nx = n,
+            nz = n,
+            cell = cell,
+            erodeSteps = erodeSteps,
+            maxRooms = config.maxRooms,
+            evidence = evidence,
+            excluded = objectHighHit,
+            observedFloor = floorHit,
+            minRoomAreaM2 = MIN_LIVE_ROOM_AREA_M2
+        )
+        val roomGrid = segment.labels
+        val labelCount = segment.roomCount
 
         // Renumber rooms left to right so names stay stable while scanning.
-        val sumsX = FloatArray(seedCount + 1)
-        val sumsZ = FloatArray(seedCount + 1)
-        val counts = IntArray(seedCount + 1)
+        val sumsX = FloatArray(labelCount + 1)
+        val sumsZ = FloatArray(labelCount + 1)
+        val counts = IntArray(labelCount + 1)
         for (iz in 0 until n) {
             for (ix in 0 until n) {
                 val l = roomGrid[iz * n + ix]
-                if (l in 1..seedCount) {
+                if (l in 1..labelCount) {
                     counts[l]++
                     sumsX[l] += ix.toFloat()
                     sumsZ[l] += iz.toFloat()
                 }
             }
         }
-        val validOld = (1..seedCount).filter { counts[it] * cell * cell >= MIN_LIVE_ROOM_AREA_M2 }
-            .sortedWith(compareBy<Int> { if (counts[it] > 0) sumsX[it] / counts[it] else 0f }
-                .thenBy { if (counts[it] > 0) sumsZ[it] / counts[it] else 0f })
-        val remap = IntArray(seedCount + 1)
-        validOld.forEachIndexed { index, old -> remap[old] = index + 1 }
+        val order = (1..labelCount)
+            .filter { counts[it] > 0 }
+            .sortedWith(compareBy<Int> { sumsX[it] / counts[it] }
+                .thenBy { sumsZ[it] / counts[it] })
+        val remap = IntArray(labelCount + 1)
+        order.forEachIndexed { index, old -> remap[old] = index + 1 }
         val outLabels = ShortArray(total)
         for (i in 0 until total) {
             val old = roomGrid[i]
-            val nl = if (old in 0..seedCount) remap[old] else 0
+            val nl = if (old in 0..labelCount) remap[old] else 0
             outLabels[i] = nl.toShort()
         }
         roomLabels = outLabels
