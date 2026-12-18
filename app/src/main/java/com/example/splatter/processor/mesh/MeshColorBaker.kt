@@ -20,7 +20,11 @@ class PhotoView(
     val cy: Float,
     val depthMm: ShortArray? = null,
     val depthWidth: Int = 0,
-    val depthHeight: Int = 0
+    val depthHeight: Int = 0,
+    /** Per-view exposure / white-balance gains (Space mode); 1 = unchanged. */
+    val gainR: Float = 1f,
+    val gainG: Float = 1f,
+    val gainB: Float = 1f
 )
 
 /**
@@ -124,9 +128,9 @@ class MeshColorBaker(
             }
 
             val color = pixels[v * w + u]
-            colorSumR[i] += ((color ushr 16) and 0xFF) / 255f * weight
-            colorSumG[i] += ((color ushr 8) and 0xFF) / 255f * weight
-            colorSumB[i] += (color and 0xFF) / 255f * weight
+            colorSumR[i] += (((color ushr 16) and 0xFF) / 255f * view.gainR).coerceIn(0f, 1f) * weight
+            colorSumG[i] += (((color ushr 8) and 0xFF) / 255f * view.gainG).coerceIn(0f, 1f) * weight
+            colorSumB[i] += ((color and 0xFF) / 255f * view.gainB).coerceIn(0f, 1f) * weight
             weightSum[i] += weight
         }
     }
