@@ -427,7 +427,8 @@ object SpaceLayoutBuilder {
             floorY = floorY,
             ceilingY = floorY + heightM,
             confidence = confidence,
-            usedPlaneFloor = usedPlaneFloor
+            usedPlaneFloor = usedPlaneFloor,
+            segmentationVersion = SpaceLayout.SEGMENTATION_VERSION
         )
     }
 

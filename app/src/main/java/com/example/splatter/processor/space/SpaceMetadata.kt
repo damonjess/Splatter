@@ -28,10 +28,13 @@ data class SpaceMetadata(
     val hasTextureAtlas: Boolean = false,
     val hasTexturedGlb: Boolean = false,
     val hasTexturedObj: Boolean = false,
-    val createdMs: Long = 0L
+    val createdMs: Long = 0L,
+    /** Segmentation algorithm version that produced the saved room layout. */
+    val segmentationVersion: Int = 0
 ) {
     fun toText(): String = buildString {
         appendLine(TEXT_VERSION)
+        appendLine("segmentationVersion=$segmentationVersion")
         appendLine("scanType=${scanType.id}")
         appendLine("durationMs=$durationMs")
         appendLine("coverage=$coveragePercent")
@@ -63,7 +66,7 @@ data class SpaceMetadata(
     }
 
     companion object {
-        const val TEXT_VERSION = "space_meta_v1"
+        const val TEXT_VERSION = "space_meta_v2"
         const val FILENAME = "space_meta.txt"
         const val CONFIG_FILENAME = "space_config.txt"
 
@@ -101,7 +104,8 @@ data class SpaceMetadata(
                 hasTextureAtlas = map["textureAtlas"] == "1",
                 hasTexturedGlb = map["texturedGlb"] == "1",
                 hasTexturedObj = map["texturedObj"] == "1",
-                createdMs = map["createdMs"]?.toLongOrNull() ?: 0L
+                createdMs = map["createdMs"]?.toLongOrNull() ?: 0L,
+                segmentationVersion = map["segmentationVersion"]?.toIntOrNull() ?: 0
             )
         }
 

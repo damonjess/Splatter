@@ -63,6 +63,7 @@ import com.example.splatter.processor.space.SpaceMeasurementsStore
 import com.example.splatter.processor.space.SpaceMetadata
 import com.example.splatter.processor.space.SpaceRayPicker
 import com.example.splatter.processor.space.SpaceReconstructor
+import com.example.splatter.processor.space.SpaceSavedCaptureMigration
 import com.example.splatter.processor.space.SpaceUvStore
 import com.example.splatter.ui.theme.Amber
 import com.example.splatter.ui.theme.Fog
@@ -251,8 +252,11 @@ fun SpaceViewerScreen(
 
     LaunchedEffect(dir, mesh) {
         val loaded = withContext(Dispatchers.IO) {
-            val meta = SpaceMetadata.load(File(dir, SpaceMetadata.FILENAME))
-            val lay = try {
+            // Upgrade stale room layouts from older algorithms without
+            // rebuilding the saved mesh or texture atlas.
+            val migration = SpaceSavedCaptureMigration.migrate(dir, mesh)
+            val meta = migration.metadata ?: SpaceMetadata.load(File(dir, SpaceMetadata.FILENAME))
+            val lay = migration.layout ?: try {
                 val f = File(dir, SpaceLayout.FILENAME)
                 if (f.isFile) SpaceLayout.fromText(f.readText()) else null
             } catch (_: Exception) {

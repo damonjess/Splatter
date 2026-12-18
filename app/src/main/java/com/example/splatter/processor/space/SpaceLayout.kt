@@ -68,7 +68,9 @@ data class SpaceLayout(
     val floorY: Float,
     val ceilingY: Float,
     val confidence: SpaceConfidence = SpaceConfidence.MEDIUM,
-    val usedPlaneFloor: Boolean = false
+    val usedPlaneFloor: Boolean = false,
+    /** Segmentation algorithm version that produced this layout. 0 means legacy. */
+    val segmentationVersion: Int = 0
 ) {
     val isUsable: Boolean get() = rooms.isNotEmpty() && totalAreaM2 > 0.05f
 
@@ -101,6 +103,7 @@ data class SpaceLayout(
 
     fun toText(): String = buildString {
         appendLine(TEXT_VERSION)
+        appendLine("segmentationVersion=$segmentationVersion")
         appendLine("floorY=${fmt(floorY, 4)}")
         appendLine("ceilingY=${fmt(ceilingY, 4)}")
         appendLine("height=${fmt(ceilingHeightM, 4)}")
@@ -247,9 +250,16 @@ data class SpaceLayout(
     }
 
     companion object {
-        const val TEXT_VERSION = "space_layout_v1"
+        const val TEXT_VERSION = "space_layout_v2"
         const val FILENAME = "space_layout.txt"
         const val SVG_FILENAME = "space_plan.svg"
+
+        /**
+         * Bump this when room segmentation changes. Saved layouts with an
+         * older version are regenerated from the saved mesh without rebuilding
+         * the mesh or texture atlas.
+         */
+        const val SEGMENTATION_VERSION = 2
 
         fun fromText(text: String): SpaceLayout? {
             val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -265,6 +275,7 @@ data class SpaceLayout(
             var footprintArea = 0f
             var confidence = SpaceConfidence.MEDIUM
             var usedPlaneFloor = false
+            var segmentationVersion = 0
 
             val doorways = ArrayList<SpaceDoorway>()
             data class RoomRow(
@@ -284,6 +295,7 @@ data class SpaceLayout(
                 val key = line.substring(0, eq).trim()
                 val value = line.substring(eq + 1).trim()
                 when (key) {
+                    "segmentationVersion" -> value.toIntOrNull()?.let { segmentationVersion = it }
                     "floorY" -> value.toFloatOrNull()?.let { floorY = it }
                     "ceilingY" -> value.toFloatOrNull()?.let { ceilingY = it }
                     "height" -> value.toFloatOrNull()?.let { height = it }
@@ -385,7 +397,8 @@ data class SpaceLayout(
                 floorY = floorY,
                 ceilingY = ceilingY,
                 confidence = confidence,
-                usedPlaneFloor = usedPlaneFloor
+                usedPlaneFloor = usedPlaneFloor,
+                segmentationVersion = segmentationVersion
             )
         }
 

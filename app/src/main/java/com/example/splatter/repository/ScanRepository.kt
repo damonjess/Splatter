@@ -8,6 +8,7 @@ import android.util.Log
 import com.example.splatter.model.ScanMode
 import com.example.splatter.model.ScanSession
 import com.example.splatter.processor.panorama.PanoramaProcessor
+import com.example.splatter.processor.space.SpaceSavedCaptureMigration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -65,6 +66,11 @@ class ScanRepository(private val context: Context) {
 
             val modeFile = File(dir, "mode.txt")
             val scanMode = if (modeFile.exists()) ScanMode.fromId(modeFile.readText().trim()) else ScanMode.OBJECT
+            if (scanMode == ScanMode.SPACE) {
+                // Bring legacy saved captures up to the current segmentation
+                // version before the gallery or viewer reads their metadata.
+                SpaceSavedCaptureMigration.migrate(dir)
+            }
             val imported = scanMode == ScanMode.PHOTOS || scanMode == ScanMode.VIDEO
             val thumbFile = if (panoramaFile.exists()) {
                 ensurePanoramaThumbnail(dir, panoramaFile)

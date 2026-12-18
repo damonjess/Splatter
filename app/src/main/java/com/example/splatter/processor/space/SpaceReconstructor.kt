@@ -649,7 +649,8 @@ object SpaceReconstructor {
             hasTextureAtlas = atlasResult != null,
             hasTexturedGlb = texturedGlb,
             hasTexturedObj = texturedObj,
-            createdMs = System.currentTimeMillis()
+            createdMs = System.currentTimeMillis(),
+            segmentationVersion = SpaceLayout.SEGMENTATION_VERSION
         )
         try {
             SpaceMetadata.save(File(datasetDir, SpaceMetadata.FILENAME), metadata)
