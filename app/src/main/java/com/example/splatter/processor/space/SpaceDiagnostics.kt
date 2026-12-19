@@ -57,6 +57,7 @@ class SpaceDiagnosticsReport {
     var maxFrameGapMs: Long = 0L
     var maxDepthGapMs: Long = 0L
     var geometryFramesSelected: Int = 0
+    var geometryFramesRealigned: Int = 0
     var geometryFramesFused: Int = 0
     var geometrySkippedOverlap: Int = 0
     var geometrySkippedIntrinsics: Int = 0
@@ -72,6 +73,13 @@ class SpaceDiagnosticsReport {
     var maxFrameRotationDeg: Float = 0f
     var motionOutliers: Int = 0
     var motionOutlierDetails: String = ""
+    var poseSegments: Int = 1
+    var poseDiscontinuities: Int = 0
+    var poseDiscontinuitiesAligned: Int = 0
+    var poseDiscontinuitiesExcluded: Int = 0
+    var poseFramesRealigned: Int = 0
+    var poseFramesExcluded: Int = 0
+    var poseDiscontinuityDetails: String = ""
     var overlapChecks: Int = 0
     val overlapMedians = ArrayList<Float>()
     val overlapInliers = ArrayList<Float>()
@@ -155,6 +163,7 @@ class SpaceDiagnosticsReport {
         diag.line("max_frame_gap_ms", maxFrameGapMs)
         diag.line("max_depth_gap_ms", maxDepthGapMs)
         diag.line("geometry_frames_selected", geometryFramesSelected)
+        diag.line("geometry_frames_realigned", geometryFramesRealigned)
         diag.line("geometry_frames_fused", geometryFramesFused)
         diag.line("geometry_frames_skipped_overlap", geometrySkippedOverlap)
         diag.line("geometry_frames_skipped_intrinsics", geometrySkippedIntrinsics)
@@ -181,6 +190,15 @@ class SpaceDiagnosticsReport {
         diag.line("motion_outliers", motionOutliers)
         if (motionOutlierDetails.isNotEmpty()) {
             diag.line("motion_outlier_details", motionOutlierDetails)
+        }
+        diag.line("pose_segments", poseSegments)
+        diag.line("pose_discontinuities", poseDiscontinuities)
+        diag.line("pose_discontinuities_aligned", poseDiscontinuitiesAligned)
+        diag.line("pose_discontinuities_excluded", poseDiscontinuitiesExcluded)
+        diag.line("pose_frames_realigned", poseFramesRealigned)
+        diag.line("pose_frames_excluded", poseFramesExcluded)
+        if (poseDiscontinuityDetails.isNotEmpty()) {
+            diag.line("pose_discontinuity_details", poseDiscontinuityDetails)
         }
         diag.line("depth_overlap_checks", overlapChecks)
         diag.line("depth_overlap_median_cm", medianOf(overlapMedians) * 100f)

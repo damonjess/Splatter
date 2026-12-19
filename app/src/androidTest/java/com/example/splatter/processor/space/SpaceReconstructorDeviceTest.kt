@@ -1,5 +1,6 @@
 package com.example.splatter.processor.space
 
+import android.content.Intent
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -27,7 +28,55 @@ class SpaceReconstructorDeviceTest {
         val context = targetContext()
         val scans = File(context.getExternalFilesDir(null), "scans")
         return scans.listFiles { f -> f.isDirectory && f.name.startsWith("scan_") }
-            ?.maxByOrNull { it.lastModified() }
+            ?.mapNotNull { dir ->
+                var latestPose = -1L
+                var hasDepth = false
+                for (file in dir.listFiles() ?: return@mapNotNull null) {
+                    if (!file.isFile) continue
+                    if (file.name.startsWith("pose_") && file.name.endsWith(".txt")) {
+                        val ts = file.name.removePrefix("pose_").removeSuffix(".txt").toLongOrNull()
+                        if (ts != null && ts > latestPose) latestPose = ts
+                    } else if (file.name.startsWith("depth_") && file.name.endsWith(".raw")) {
+                        hasDepth = true
+                    }
+                }
+                if (latestPose >= 0 && hasDepth) dir to latestPose else null
+            }
+            ?.maxByOrNull { it.second }
+            ?.first
+    }
+
+    /**
+     * The physical kitchen capture is the Phase 6A regression fixture. Select
+     * it by ID so a newer unrelated scan cannot silently remove its coverage.
+     */
+    private fun kitchenFixtureScan(): File? {
+        val context = targetContext()
+        val dir = File(File(context.getExternalFilesDir(null), "scans"), "scan_1797623320785")
+        if (!dir.isDirectory) return null
+        val hasDepth = dir.listFiles()?.any {
+            it.isFile && it.name.startsWith("depth_") && it.name.endsWith(".raw")
+        } == true
+        return if (hasDepth) dir else null
+    }
+
+    /**
+     * OEM power management (observed on HONOR) can freeze an instrumentation
+     * process that has no visible activity. Starting the app's main screen
+     * keeps the process in the foreground while reconstruction runs.
+     */
+    private fun keepTargetForeground() {
+        val context = targetContext()
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+        if (launch == null) {
+            throw AssertionError("No launch intent for ${context.packageName}; cannot keep test foreground")
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        try {
+            InstrumentationRegistry.getInstrumentation().startActivitySync(launch)
+        } catch (t: Throwable) {
+            throw AssertionError("Could not start ${context.packageName} foreground activity", t)
+        }
     }
 
     private fun isInputFile(name: String): Boolean =
@@ -60,13 +109,14 @@ class SpaceReconstructorDeviceTest {
 
     @Test
     fun reconstructsSavedScanAndWritesDiagnostics() {
-        val source = newestScan()
+        val source = kitchenFixtureScan() ?: newestScan()
         assumeTrue("No saved scan on device", source != null)
         source!!
         val context = targetContext()
         val root = File(context.cacheDir, "space_device_verify")
         val work = File(root, "success_${System.nanoTime()}")
         try {
+            keepTargetForeground()
             copyScanInputs(source, work)
             val (type, duration) = scanTypeAndDuration(source)
             val result = runBlocking {
@@ -81,6 +131,39 @@ class SpaceReconstructorDeviceTest {
             assertTrue("geometry not fused", report.contains("geometry_frames_fused=") &&
                 !report.contains("geometry_frames_fused=0\n"))
             assertTrue("mesh stats missing", report.contains("triangles=") && report.contains("unique_positions="))
+            assertTrue(
+                "pose continuity diagnostics missing",
+                report.contains("pose_segments=") &&
+                    report.contains("pose_discontinuities=") &&
+                    report.contains("pose_discontinuities_aligned=") &&
+                    report.contains("pose_discontinuities_excluded=") &&
+                    report.contains("geometry_frames_realigned=") &&
+                    report.contains("pose_discontinuity_details=")
+            )
+            if (source.name == "scan_1797623320785") {
+                // Physical kitchen regression fixture: both large persistent
+                // coordinate jumps must be detected and aligned, and no frame
+                // segment may be fused without an accepted transform.
+                val detailLine = report.lineSequence()
+                    .firstOrNull { it.startsWith("pose_discontinuity_details=") }
+                    ?.removePrefix("pose_discontinuity_details=")
+                    ?: ""
+                val events = detailLine.split("; ").filter { it.isNotBlank() }
+                for (ts in listOf("1797623440600", "1797623562507")) {
+                    val event = events.firstOrNull { it.startsWith("$ts:idx=") }
+                    assertTrue("kitchen jump $ts missing from: $detailLine", event != null)
+                    assertTrue("kitchen jump $ts not aligned: $event", event!!.contains("action=aligned("))
+                }
+                assertTrue(
+                    "kitchen excluded a pose segment: $detailLine",
+                    report.contains("pose_discontinuities_excluded=0\n")
+                )
+                assertTrue(
+                    "kitchen frames were not realigned: $report",
+                    !report.contains("pose_frames_realigned=0\n") &&
+                        !report.contains("geometry_frames_realigned=0\n")
+                )
+            }
             assertTrue("atlas did not bake", result.usedTextureAtlas)
             assertTrue("report atlas status not atlas", report.contains("atlas_status=atlas\n"))
             assertTrue("charts missing", report.contains("charts=") && !report.contains("charts=0\n"))

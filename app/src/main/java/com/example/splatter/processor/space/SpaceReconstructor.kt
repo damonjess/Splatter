@@ -25,6 +25,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 
 /**
  * On-device Space reconstruction pipeline.
@@ -68,6 +69,8 @@ object SpaceReconstructor {
         val imgHeight: Int
     ) {
         fun hasDepth(dir: File): Boolean = File(dir, "depth_$timestamp.raw").isFile
+        fun withPose(alignedPose: FloatArray): FrameInfo =
+            FrameInfo(timestamp, alignedPose, fx, fy, cx, cy, imgWidth, imgHeight)
     }
 
     private class DepthData(val values: ShortArray, val width: Int, val height: Int)
@@ -126,27 +129,9 @@ object SpaceReconstructor {
             return@withContext null
         }
 
-        // ---- capture/tracking summary + motion outliers ----
+        // ---- capture/tracking summary + pose continuity ----
         val allPoses = frames.mapIndexed { i, f -> SpaceFramePose(i, f.timestamp, f.pose) }
-        val motionOutliers = SpaceKeyframeSelector.motionOutlierIndices(allPoses)
-        val outlierDetails = ArrayList<String>()
-        for (pos in motionOutliers.sorted()) {
-            if (pos <= 0 || pos >= frames.size) continue
-            val prev = frames[pos - 1]
-            val cur = frames[pos]
-            val dx = cur.pose[12] - prev.pose[12]
-            val dy = cur.pose[13] - prev.pose[13]
-            val dz = cur.pose[14] - prev.pose[14]
-            val step = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
-            val rot = angleBetweenDegrees(allPoses[pos - 1].forward(), allPoses[pos].forward())
-            outlierDetails.add("${cur.timestamp}:${(step * 100).toInt()}cm/${rot.toInt()}deg/" +
-                "${cur.timestamp - prev.timestamp}ms")
-        }
-        report.motionOutliers = motionOutliers.size
-        report.motionOutlierDetails = outlierDetails.joinToString("; ")
-        val usableFrames = frames.filterIndexed { idx, _ -> idx !in motionOutliers }
         val allDepthFramesRaw = frames.filter { it.hasDepth(datasetDir) }
-        val depthFrames = usableFrames.filter { it.hasDepth(datasetDir) }
         report.framesWithDepth = allDepthFramesRaw.size
         report.framesMissingDepth = frames.size - allDepthFramesRaw.size
         report.framesMissingConfidence = allDepthFramesRaw.count {
@@ -156,12 +141,76 @@ object SpaceReconstructor {
             File(datasetDir, "confdims_${it.timestamp}.txt").isFile
         }
 
-        // Map each frame to the previous saved depth frame (even a frame later
-        // rejected as a motion outlier) so depth consistency can be checked
-        // against the closest capture in time.
+        // Pose continuity runs before keyframe selection, overlap checks and
+        // TSDF fusion so shifted coordinate frames are aligned or excluded.
+        val poseProbe = createPoseDepthProbe(frames, datasetDir, config)
+        val continuity = SpacePoseContinuity.analyze(allPoses, poseProbe)
+        val isolatedDetails = continuity.isolatedEvents.map { event ->
+            "${event.timestampMs}:idx=${event.boundaryIndex}:" +
+                "step=${fmt(event.translationM, 2)}m/rot=${fmt(event.rotationDeg, 1)}deg:" +
+                event.reason
+        }
+        report.motionOutliers = continuity.isolatedEvents.size
+        report.motionOutlierDetails = isolatedDetails.joinToString("; ")
+        val hasDepth = BooleanArray(frames.size) { frames[it].hasDepth(datasetDir) }
+        val depthProvider = SpaceSegmentResolver.DepthProvider { idx, pose ->
+            val target = frames.getOrNull(idx) ?: return@DepthProvider null
+            prepareDepth(datasetDir, target.withPose(pose), config, median = false)?.frame
+        }
+        val resolution = SpaceSegmentResolver.resolve(
+            frames = allPoses,
+            continuity = continuity,
+            hasDepth = hasDepth,
+            depthProvider = depthProvider,
+            minDepthM = config.minDepthMeters,
+            maxDepthM = config.maxDepthMeters
+        )
+        val usableFrames = ArrayList<FrameInfo>(frames.size)
+        val realignedTimestamps = HashSet<Long>()
+        var poseFramesRealigned = 0
+        var poseFramesExcluded = 0
+        for ((idx, frame) in frames.withIndex()) {
+            val alignedPose = resolution.alignedPoseByFrame.getOrNull(idx)
+            if (alignedPose == null) {
+                poseFramesExcluded++
+                continue
+            }
+            if (resolution.realignedFlags.getOrElse(idx) { false }) {
+                usableFrames.add(frame.withPose(alignedPose))
+                realignedTimestamps.add(frame.timestamp)
+                poseFramesRealigned++
+            } else {
+                usableFrames.add(frame)
+            }
+        }
+        val discontinuityDetails = continuity.discontinuities.map { event ->
+            val action = formatAction(resolution.actions[event.boundaryIndex])
+            "${event.timestampMs}:idx=${event.boundaryIndex}:" +
+                "step=${fmt(event.translationM, 3)}m/rot=${fmt(event.rotationDeg, 1)}deg/" +
+                "dt=${event.dtMs}ms/speed=${fmt(event.speedMps, 2)}mps:" +
+                "${event.reason}:$action"
+        }
+        val alignedShifts = continuity.discontinuities.count { event ->
+            resolution.actions[event.boundaryIndex] is SpaceSegmentResolver.Action.Aligned
+        }
+        val excludedShifts = continuity.discontinuities.count { event ->
+            resolution.actions[event.boundaryIndex] is SpaceSegmentResolver.Action.Excluded
+        }
+        report.poseSegments = continuity.segments.size
+        report.poseDiscontinuities = continuity.discontinuities.size
+        report.poseDiscontinuitiesAligned = alignedShifts
+        report.poseDiscontinuitiesExcluded = excludedShifts
+        report.poseFramesRealigned = poseFramesRealigned
+        report.poseFramesExcluded = poseFramesExcluded
+        report.poseDiscontinuityDetails = discontinuityDetails.joinToString("; ")
+
+        val depthFrames = usableFrames.filter { it.hasDepth(datasetDir) }
+
+        // Map each included frame to the previous included depth frame so
+        // depth consistency is checked in the aligned main coordinate frame.
         val previousDepthFrame = HashMap<Long, FrameInfo>()
         var rawPrevDepth: FrameInfo? = null
-        for (f in allDepthFramesRaw) {
+        for (f in depthFrames) {
             if (rawPrevDepth != null && f.timestamp - rawPrevDepth.timestamp in 1..1_000L) {
                 previousDepthFrame[f.timestamp] = rawPrevDepth
             }
@@ -216,6 +265,7 @@ object SpaceReconstructor {
             usableFrames, config.maxColorViews, config.keyframeTranslationM * 0.8f, config.keyframeRotationDeg * 0.8f
         )
         report.geometryFramesSelected = geometryFrames.size
+        report.geometryFramesRealigned = geometryFrames.count { it.timestamp in realignedTimestamps }
         report.colorViewsSelected = colorFrames.size
         if (geometryFrames.isEmpty()) {
             report.failureReason = "no_geometry_keyframes"
@@ -226,7 +276,8 @@ object SpaceReconstructor {
         Log.i(
             TAG,
             "Space ${scanType.id}: ${frames.size} frames, " +
-                "${motionOutliers.size} motion outliers, ${depthFrames.size} depth frames, " +
+                "${continuity.discontinuities.size} pose discontinuities (${alignedShifts} aligned), " +
+                "${continuity.isolatedOutliers.size} isolated outliers, ${depthFrames.size} depth frames, " +
                 "${geometryFrames.size} geometry keyframes, ${colorFrames.size} colour views"
         )
 
@@ -727,6 +778,98 @@ object SpaceReconstructor {
             }
             throw e
         }
+    }
+
+    private fun fmt(value: Float, decimals: Int): String =
+        String.format(Locale.US, "%.${decimals}f", value)
+
+    private fun fmtOrNone(value: Float, decimals: Int): String =
+        if (value.isFinite()) fmt(value, decimals) else "none"
+
+    private fun formatAction(action: SpaceSegmentResolver.Action?): String = when (action) {
+        is SpaceSegmentResolver.Action.Aligned ->
+            "action=aligned(frames=${action.framesPassed}/${action.framesChecked}," +
+                "median=${fmtOrNone(action.medianResidualM * 100f, 2)}cm," +
+                "inliers=${fmt(action.inlierFraction * 100f, 1)}%," +
+                "corr=${fmt(action.correctionTranslationM * 100f, 1)}cm/" +
+                "${fmt(action.correctionRotationDeg, 1)}deg)"
+        is SpaceSegmentResolver.Action.Excluded -> {
+            val alignment = action.alignment
+            if (alignment == null) {
+                "action=excluded(reason=${action.reason})"
+            } else {
+                "action=excluded(reason=${action.reason}," +
+                    "frames=${alignment.framesPassed}/${alignment.framesChecked}," +
+                    "median=${fmtOrNone(alignment.medianResidualM * 100f, 2)}cm," +
+                    "inliers=${fmt(alignment.inlierFraction * 100f, 1)}%," +
+                    "corr=${fmt(alignment.correctionTranslationM * 100f, 1)}cm/" +
+                    "${fmt(alignment.correctionRotationDeg, 1)}deg)"
+            }
+        }
+        null -> "action=unknown"
+    }
+
+    /**
+     * Checks raw pose/depth agreement around a candidate shift. A consistent
+     * overlap means the motion is genuine fast camera movement. Inconsistent
+     * overlap strongly supports a coordinate-frame jump. Missing depth is
+     * reported as UNKNOWN so only strong pose evidence splits there.
+     */
+    private fun createPoseDepthProbe(
+        frames: List<FrameInfo>,
+        datasetDir: File,
+        config: SpaceConfig
+    ): SpacePoseContinuity.DepthProbe = SpacePoseContinuity.DepthProbe { boundaryIndex ->
+        if (boundaryIndex <= 0 || boundaryIndex >= frames.size) {
+            return@DepthProbe SpacePoseContinuity.DepthProbeResult.UNKNOWN
+        }
+        val boundaryTs = frames[boundaryIndex].timestamp
+        var before: FrameInfo? = null
+        var i = boundaryIndex - 1
+        var steps = 0
+        while (i >= 0 && steps < 60 && boundaryTs - frames[i].timestamp <= 5_000L) {
+            if (frames[i].hasDepth(datasetDir)) {
+                before = frames[i]
+                break
+            }
+            i--
+            steps++
+        }
+        var after: FrameInfo? = null
+        i = boundaryIndex
+        steps = 0
+        while (i < frames.size && steps < 60 && frames[i].timestamp - boundaryTs <= 5_000L) {
+            if (frames[i].hasDepth(datasetDir)) {
+                after = frames[i]
+                break
+            }
+            i++
+            steps++
+        }
+        if (before == null || after == null) {
+            return@DepthProbe SpacePoseContinuity.DepthProbeResult.UNKNOWN
+        }
+        val preparedBefore = prepareDepth(datasetDir, before, config, median = false)?.frame
+            ?: return@DepthProbe SpacePoseContinuity.DepthProbeResult.UNKNOWN
+        val preparedAfter = prepareDepth(datasetDir, after, config, median = false)?.frame
+            ?: return@DepthProbe SpacePoseContinuity.DepthProbeResult.UNKNOWN
+        val overlap = SpaceDepthOverlap.evaluate(
+            preparedBefore,
+            preparedAfter,
+            config.minDepthMeters,
+            config.maxDepthMeters,
+            sampleStep = 4
+        ) ?: return@DepthProbe SpacePoseContinuity.DepthProbeResult.UNKNOWN
+        if (overlap.samples < 60) {
+            return@DepthProbe SpacePoseContinuity.DepthProbeResult.UNKNOWN
+        }
+        if (overlap.medianAbsErrorM <= 0.08f && overlap.inlierFraction >= 0.35f) {
+            return@DepthProbe SpacePoseContinuity.DepthProbeResult.CONSISTENT
+        }
+        if (overlap.medianAbsErrorM >= 0.12f && overlap.inlierFraction <= 0.35f) {
+            return@DepthProbe SpacePoseContinuity.DepthProbeResult.INCONSISTENT
+        }
+        SpacePoseContinuity.DepthProbeResult.UNKNOWN
     }
 
     private fun enumerateFrames(datasetDir: File): List<FrameInfo> {
